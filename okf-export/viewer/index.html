@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Odoo Agentic — OKF Concept Graph</title>
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f1117; color: #e2e8f0; display: flex; height: 100vh; overflow: hidden; }
+
+  #sidebar {
+    width: 320px; min-width: 260px; background: #1a1d2e; border-right: 1px solid #2d3154;
+    display: flex; flex-direction: column; overflow: hidden; flex-shrink: 0;
+  }
+  #sidebar-header { padding: 20px 18px 14px; border-bottom: 1px solid #2d3154; }
+  #sidebar-header h1 { font-size: 14px; font-weight: 700; color: #a5b4fc; letter-spacing: 0.04em; text-transform: uppercase; }
+  #sidebar-header p { font-size: 12px; color: #64748b; margin-top: 4px; }
+
+  #legend { padding: 14px 18px; border-bottom: 1px solid #2d3154; }
+  #legend h2 { font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 10px; }
+  .legend-item { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 12px; color: #94a3b8; }
+  .legend-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
+
+  #detail { flex: 1; padding: 18px; overflow-y: auto; }
+  #detail h2 { font-size: 13px; font-weight: 700; color: #c7d2fe; margin-bottom: 10px; }
+  #detail-content { font-size: 12px; color: #94a3b8; line-height: 1.7; }
+  .detail-row { display: flex; gap: 8px; margin-bottom: 6px; }
+  .detail-label { color: #64748b; flex-shrink: 0; width: 80px; }
+  .detail-value { color: #e2e8f0; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 9999px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+  .badge-low { background: #14532d; color: #86efac; }
+  .badge-medium { background: #451a03; color: #fcd34d; }
+  .badge-high { background: #450a0a; color: #fca5a5; }
+  .badge-domain { background: #1e1b4b; color: #a5b4fc; }
+  .badge-business { background: #0c1a40; color: #60a5fa; }
+  .badge-audit { background: #1c1917; color: #a8a29e; }
+
+  #graph-area { flex: 1; position: relative; overflow: hidden; }
+  svg { width: 100%; height: 100%; }
+
+  .node circle { cursor: pointer; transition: r 0.15s, filter 0.15s; }
+  .node circle:hover { filter: brightness(1.3); }
+  .node text { pointer-events: none; font-size: 11px; fill: #cbd5e1; text-anchor: middle; dominant-baseline: central; }
+  .node.selected circle { stroke: #a5b4fc; stroke-width: 2.5; filter: brightness(1.2); }
+
+  .link { stroke-opacity: 0.35; }
+  .link.approval { stroke-dasharray: 5,3; stroke-opacity: 0.6; }
+
+  #info-bar {
+    position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+    background: rgba(26,29,46,0.92); border: 1px solid #2d3154; border-radius: 8px;
+    padding: 7px 16px; font-size: 11px; color: #64748b; backdrop-filter: blur(4px);
+    pointer-events: none;
+  }
+
+  #controls {
+    position: absolute; top: 14px; right: 14px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .ctrl-btn {
+    background: rgba(26,29,46,0.92); border: 1px solid #2d3154; color: #94a3b8;
+    width: 32px; height: 32px; border-radius: 6px; cursor: pointer; font-size: 16px;
+    display: flex; align-items: center; justify-content: center; backdrop-filter: blur(4px);
+    transition: background 0.15s;
+  }
+  .ctrl-btn:hover { background: #2d3154; color: #e2e8f0; }
+</style>
+</head>
+<body>
+
+<div id="sidebar">
+  <div id="sidebar-header">
+    <h1>OKF Concept Graph</h1>
+    <p>Odoo Agentic Headless · business comprehension layer</p>
+  </div>
+  <div id="legend">
+    <h2>Node types</h2>
+    <div class="legend-item"><div class="legend-dot" style="background:#3b82f6"></div>Business entity</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#8b5cf6"></div>ERP domain</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#22c55e"></div>Low-risk operation</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#f59e0b"></div>Medium-risk operation</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#ef4444"></div>High-risk operation</div>
+    <div class="legend-item"><div class="legend-dot" style="background:#6b7280"></div>Audit / governance</div>
+  </div>
+  <div id="detail">
+    <h2>Select a node</h2>
+    <div id="detail-content" style="color:#4b5563">Click any node in the graph to inspect its properties.</div>
+  </div>
+</div>
+
+<div id="graph-area">
+  <svg id="graph"></svg>
+  <div id="controls">
+    <button class="ctrl-btn" id="zoom-in" title="Zoom in">+</button>
+    <button class="ctrl-btn" id="zoom-out" title="Zoom out">−</button>
+    <button class="ctrl-btn" id="zoom-fit" title="Fit">⊞</button>
+  </div>
+  <div id="info-bar">Drag to pan · Scroll to zoom · Click node for details</div>
+</div>
+
+<script>
+const GRAPH = {
+  nodes: [
+    // Business core
+    { id: "company",      label: "Company",       group: "business", desc: "Current Odoo company context. Root concept for all business knowledge.", resource: "/agentic/v1/business_snapshot", tags: ["odoo","company","business-context"] },
+    { id: "capabilities", label: "Capabilities",  group: "business", desc: "Installed modules, tracked domains, allowed operations, guardrails and permission profiles.", resource: "/agentic/v1/capabilities", tags: ["odoo","agentic-api","capabilities"] },
+
+    // ERP domains
+    { id: "contacts",     label: "Contacts",      group: "domain",  model: "res.partner",       desc: "Customer and supplier contact records." },
+    { id: "crm_pipeline", label: "CRM Pipeline",  group: "domain",  model: "crm.lead",          desc: "Sales opportunities and leads tracked through pipeline stages." },
+    { id: "sales",        label: "Sales",         group: "domain",  model: "sale.order",        desc: "Sales quotations and confirmed orders." },
+    { id: "purchasing",   label: "Purchasing",    group: "domain",  model: "purchase.order",    desc: "Purchase orders from suppliers." },
+    { id: "inventory",    label: "Inventory",     group: "domain",  model: "stock.picking",     desc: "Warehouse stock movements and delivery orders." },
+    { id: "accounting",   label: "Accounting",    group: "domain",  model: "account.move",      desc: "Invoices, bills, payments and journal entries." },
+    { id: "projects",     label: "Projects",      group: "domain",  model: "project.project",   desc: "Project portfolio and task management." },
+    { id: "people",       label: "People",        group: "domain",  model: "hr.employee",       desc: "Employee directory and HR data." },
+    { id: "manufacturing",label: "Manufacturing", group: "domain",  model: "mrp.production",    desc: "Manufacturing orders and production runs." },
+    { id: "support",      label: "Support",       group: "domain",  model: "helpdesk.ticket",   desc: "Helpdesk tickets and customer support cases." },
+
+    // Low-risk read operations
+    { id: "op_schema",     label: "schema",            group: "op_low",    endpoint: "/agentic/v1/schema",            risk: "low",    effect: "Read Odoo model field metadata without executing changes." },
+    { id: "op_search",     label: "search_read",       group: "op_low",    endpoint: "/agentic/v1/search_read",       risk: "low",    effect: "Query any Odoo model with domain filters and field selection." },
+    { id: "op_snapshot",   label: "business_snapshot", group: "op_low",    endpoint: "/agentic/v1/business_snapshot", risk: "low",    effect: "Executive summary of ERP model counts and trends." },
+    { id: "op_events",     label: "business_events",   group: "op_low",    endpoint: "/agentic/v1/business_events",   risk: "low",    effect: "Normalized recent activity across CRM, Sales, Inventory, Accounting and Projects." },
+    { id: "op_cockpit",    label: "business_cockpit",  group: "op_low",    endpoint: "/agentic/v1/business_cockpit",  risk: "low",    effect: "Executive JSON: revenue, pipeline, cash, inventory risk, delivery risk." },
+    { id: "op_plan",       label: "action_plan",       group: "op_low",    endpoint: "/agentic/v1/action_plan",       risk: "low",    effect: "Map a natural-language goal to typed Odoo operations — no execution." },
+    { id: "op_risk",       label: "risk_classification",group:"op_low",    endpoint: "/agentic/v1/risk_classification",risk:"low",   effect: "Score a set of operations for financial, destructive and state-change risk." },
+    { id: "op_okf",        label: "okf_bundle",        group: "op_low",    endpoint: "/agentic/v1/okf_bundle",        risk: "low",    effect: "Export ERP business context as OKF v0.1 Markdown files." },
+    { id: "op_profiles",   label: "permission_profiles",group:"op_low",   endpoint: "/agentic/v1/permission_profiles",risk:"low",   effect: "List and describe executive/ops/finance/admin permission profiles." },
+
+    // Medium-risk operations
+    { id: "op_approvals",  label: "approval_requests", group: "op_med",    endpoint: "/agentic/v1/approval_requests", risk: "medium", effect: "Create or list durable AHR-... approval references for risky operations." },
+
+    // High-risk operations
+    { id: "op_execute",    label: "execute_plan",      group: "op_high",   endpoint: "/agentic/v1/execute_plan",      risk: "high",   effect: "Execute an approved action plan with rollback hints. Requires approved AHR-... reference." },
+
+    // Audit / governance
+    { id: "op_audit",      label: "audit_logs",        group: "audit",     endpoint: "/agentic/v1/audit_logs",        risk: "low",    effect: "Query the agentic.request.log audit trail with filters and retention policy." },
+    { id: "audit_model",   label: "Request Log",       group: "audit",     model: "agentic.request.log",  desc: "Persistent audit row for every API call: endpoint, auth result, payload, response, status." },
+    { id: "approval_model",label: "Approval Queue",    group: "audit",     model: "agentic.approval.request", desc: "Durable AHR-... approval records with pending / approved / rejected / consumed lifecycle." },
+  ],
+
+  links: [
+    // Business core → domains
+    { source: "company",      target: "capabilities",  type: "structure" },
+    { source: "capabilities", target: "contacts",      type: "tracks" },
+    { source: "capabilities", target: "crm_pipeline",  type: "tracks" },
+    { source: "capabilities", target: "sales",         type: "tracks" },
+    { source: "capabilities", target: "purchasing",    type: "tracks" },
+    { source: "capabilities", target: "inventory",     type: "tracks" },
+    { source: "capabilities", target: "accounting",    type: "tracks" },
+    { source: "capabilities", target: "projects",      type: "tracks" },
+    { source: "capabilities", target: "people",        type: "tracks" },
+    { source: "capabilities", target: "manufacturing", type: "tracks" },
+    { source: "capabilities", target: "support",       type: "tracks" },
+
+    // Low-risk read ops → what they read
+    { source: "op_snapshot",  target: "company",       type: "reads" },
+    { source: "op_snapshot",  target: "contacts",      type: "reads" },
+    { source: "op_snapshot",  target: "crm_pipeline",  type: "reads" },
+    { source: "op_snapshot",  target: "sales",         type: "reads" },
+    { source: "op_snapshot",  target: "inventory",     type: "reads" },
+    { source: "op_snapshot",  target: "accounting",    type: "reads" },
+    { source: "op_events",    target: "crm_pipeline",  type: "reads" },
+    { source: "op_events",    target: "sales",         type: "reads" },
+    { source: "op_events",    target: "inventory",     type: "reads" },
+    { source: "op_events",    target: "accounting",    type: "reads" },
+    { source: "op_events",    target: "projects",      type: "reads" },
+    { source: "op_cockpit",   target: "sales",         type: "reads" },
+    { source: "op_cockpit",   target: "crm_pipeline",  type: "reads" },
+    { source: "op_cockpit",   target: "accounting",    type: "reads" },
+    { source: "op_cockpit",   target: "inventory",     type: "reads" },
+    { source: "op_schema",    target: "capabilities",  type: "reads" },
+    { source: "op_search",    target: "capabilities",  type: "reads" },
+    { source: "op_okf",       target: "company",       type: "exports" },
+    { source: "op_okf",       target: "capabilities",  type: "exports" },
+    { source: "op_profiles",  target: "capabilities",  type: "reads" },
+
+    // Planning chain
+    { source: "op_plan",      target: "op_risk",       type: "uses" },
+    { source: "op_plan",      target: "op_snapshot",   type: "uses" },
+    { source: "op_plan",      target: "op_execute",    type: "feeds" },
+
+    // Approval / execution chain
+    { source: "op_risk",      target: "op_approvals",  type: "gates" },
+    { source: "op_approvals", target: "op_execute",    type: "approval", dashed: true },
+    { source: "op_execute",   target: "op_audit",      type: "logs" },
+    { source: "op_execute",   target: "approval_model",type: "consumes" },
+
+    // Audit
+    { source: "op_audit",     target: "audit_model",   type: "queries" },
+    { source: "approval_model",target: "audit_model",  type: "linked" },
+  ],
+};
+
+// ── colour palette ────────────────────────────────────────────────────────────
+const COLOR = {
+  business: "#3b82f6",
+  domain:   "#8b5cf6",
+  op_low:   "#22c55e",
+  op_med:   "#f59e0b",
+  op_high:  "#ef4444",
+  audit:    "#6b7280",
+};
+
+const RADIUS = {
+  business: 18,
+  domain:   14,
+  op_low:   10,
+  op_med:   12,
+  op_high:  14,
+  audit:    10,
+};
+
+// ── D3 setup ──────────────────────────────────────────────────────────────────
+const svg = d3.select("#graph");
+const g = svg.append("g");
+
+const zoom = d3.zoom().scaleExtent([0.15, 4]).on("zoom", e => g.attr("transform", e.transform));
+svg.call(zoom);
+
+const W = () => svg.node().getBoundingClientRect().width;
+const H = () => svg.node().getBoundingClientRect().height;
+
+// Arrow markers
+const defs = svg.append("defs");
+["#475569", "#a5b4fc", "#ef4444"].forEach((col, i) => {
+  defs.append("marker")
+    .attr("id", `arrow${i}`)
+    .attr("viewBox", "0 -5 10 10")
+    .attr("refX", 22)
+    .attr("refY", 0)
+    .attr("markerWidth", 6)
+    .attr("markerHeight", 6)
+    .attr("orient", "auto")
+    .append("path")
+    .attr("d", "M0,-5L10,0L0,5")
+    .attr("fill", col);
+});
+
+const simulation = d3.forceSimulation(GRAPH.nodes)
+  .force("link", d3.forceLink(GRAPH.links).id(d => d.id).distance(d => {
+    if (d.source.group === "business" || d.target.group === "business") return 120;
+    if (d.source.group === "domain"   || d.target.group === "domain")   return 90;
+    return 70;
+  }).strength(0.6))
+  .force("charge", d3.forceManyBody().strength(d => {
+    if (d.group === "business") return -600;
+    if (d.group === "domain")   return -350;
+    return -200;
+  }))
+  .force("center", d3.forceCenter(W() / 2, H() / 2))
+  .force("collide", d3.forceCollide(d => RADIUS[d.group] + 20));
+
+// Links
+const link = g.append("g").selectAll("line")
+  .data(GRAPH.links)
+  .join("line")
+  .attr("class", d => "link" + (d.dashed ? " approval" : ""))
+  .attr("stroke", d => d.type === "approval" ? "#a5b4fc" : d.type === "logs" ? "#ef4444" : "#475569")
+  .attr("stroke-width", d => d.type === "approval" ? 1.5 : 1)
+  .attr("marker-end", d => d.type === "approval" ? "url(#arrow1)" : d.type === "logs" ? "url(#arrow2)" : "url(#arrow0)");
+
+// Nodes
+const node = g.append("g").selectAll(".node")
+  .data(GRAPH.nodes)
+  .join("g")
+  .attr("class", "node")
+  .call(d3.drag()
+    .on("start", (e, d) => { if (!e.active) simulation.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
+    .on("drag",  (e, d) => { d.fx = e.x; d.fy = e.y; })
+    .on("end",   (e, d) => { if (!e.active) simulation.alphaTarget(0); d.fx = null; d.fy = null; })
+  )
+  .on("click", (e, d) => selectNode(d));
+
+node.append("circle")
+  .attr("r", d => RADIUS[d.group])
+  .attr("fill", d => COLOR[d.group])
+  .attr("fill-opacity", 0.85)
+  .attr("stroke", d => COLOR[d.group])
+  .attr("stroke-width", 0);
+
+node.append("text")
+  .text(d => d.label)
+  .attr("dy", d => RADIUS[d.group] + 12)
+  .style("font-size", d => d.group === "business" ? "12px" : "10px")
+  .style("fill", "#94a3b8");
+
+simulation.on("tick", () => {
+  link
+    .attr("x1", d => d.source.x).attr("y1", d => d.source.y)
+    .attr("x2", d => d.target.x).attr("y2", d => d.target.y);
+  node.attr("transform", d => `translate(${d.x},${d.y})`);
+});
+
+// ── Detail panel ──────────────────────────────────────────────────────────────
+let selected = null;
+
+function badgeFor(group, risk) {
+  if (group === "domain")   return `<span class="badge badge-domain">ERP Domain</span>`;
+  if (group === "business") return `<span class="badge badge-business">Business</span>`;
+  if (group === "audit")    return `<span class="badge badge-audit">Governance</span>`;
+  if (risk === "low")    return `<span class="badge badge-low">low risk</span>`;
+  if (risk === "medium") return `<span class="badge badge-medium">medium risk</span>`;
+  if (risk === "high")   return `<span class="badge badge-high">high risk</span>`;
+  return "";
+}
+
+function selectNode(d) {
+  if (selected) d3.selectAll(".node").classed("selected", n => n.id === d.id);
+  selected = d;
+  d3.selectAll(".node").classed("selected", n => n.id === d.id);
+
+  const rows = [];
+  rows.push(`<div class="detail-row"><span class="detail-label">Type</span><span class="detail-value">${badgeFor(d.group, d.risk)}</span></div>`);
+  if (d.model)    rows.push(`<div class="detail-row"><span class="detail-label">Model</span><span class="detail-value"><code>${d.model}</code></span></div>`);
+  if (d.endpoint) rows.push(`<div class="detail-row"><span class="detail-label">Endpoint</span><span class="detail-value"><code>${d.endpoint}</code></span></div>`);
+  if (d.risk)     rows.push(`<div class="detail-row"><span class="detail-label">Risk</span><span class="detail-value">${d.risk}</span></div>`);
+  if (d.resource) rows.push(`<div class="detail-row"><span class="detail-label">Resource</span><span class="detail-value"><code>${d.resource}</code></span></div>`);
+  if (d.tags)     rows.push(`<div class="detail-row"><span class="detail-label">Tags</span><span class="detail-value">${d.tags.join(", ")}</span></div>`);
+
+  const descText = d.desc || d.effect || "";
+  const connectedIds = new Set(
+    GRAPH.links.filter(l => (l.source.id || l.source) === d.id || (l.target.id || l.target) === d.id)
+      .map(l => (l.source.id || l.source) === d.id ? (l.target.id || l.target) : (l.source.id || l.source))
+  );
+  const connected = GRAPH.nodes.filter(n => connectedIds.has(n.id)).map(n => n.label).join(", ");
+
+  document.querySelector("#detail h2").textContent = d.label;
+  document.getElementById("detail-content").innerHTML =
+    `<p style="margin-bottom:12px;color:#cbd5e1">${descText}</p>` +
+    rows.join("") +
+    (connected ? `<div class="detail-row" style="margin-top:10px"><span class="detail-label">Connected</span><span class="detail-value">${connected}</span></div>` : "");
+}
+
+// ── Zoom controls ─────────────────────────────────────────────────────────────
+document.getElementById("zoom-in").onclick  = () => svg.transition().call(zoom.scaleBy, 1.4);
+document.getElementById("zoom-out").onclick = () => svg.transition().call(zoom.scaleBy, 0.7);
+document.getElementById("zoom-fit").onclick = () => {
+  const bounds = g.node().getBBox();
+  const pad = 40;
+  const scale = Math.min((W() - pad*2) / bounds.width, (H() - pad*2) / bounds.height, 1.5);
+  const tx = W()/2 - scale*(bounds.x + bounds.width/2);
+  const ty = H()/2 - scale*(bounds.y + bounds.height/2);
+  svg.transition().duration(500).call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
+};
+
+// Initial fit after simulation settles
+setTimeout(() => document.getElementById("zoom-fit").click(), 2500);
+</script>
+</body>
+</html>

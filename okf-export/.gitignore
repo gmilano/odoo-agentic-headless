@@ -1,0 +1,3 @@
+# Dated export snapshots are kept on disk but not tracked in git.
+# Only okf-export/viewer/ and okf-export/latest/ are committed.
+20*/
