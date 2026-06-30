@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Odoo Agentic Headless — Architecture</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0f1117;
+    color: #e2e8f0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 2rem 1rem;
+  }
+  h1 {
+    font-size: 1.4rem;
+    font-weight: 600;
+    color: #a78bfa;
+    letter-spacing: 0.03em;
+    margin-bottom: 0.3rem;
+  }
+  .subtitle {
+    font-size: 0.85rem;
+    color: #64748b;
+    margin-bottom: 2rem;
+  }
+  svg {
+    max-width: 960px;
+    width: 100%;
+    height: auto;
+    filter: drop-shadow(0 4px 24px rgba(0,0,0,0.5));
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    margin-top: 1.5rem;
+    justify-content: center;
+    font-size: 0.8rem;
+  }
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  .legend-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+  }
+</style>
+</head>
+<body>
+<h1>Odoo Agentic Headless — Architecture</h1>
+<p class="subtitle">Comprehension → Planning → Approval → Execution · v19.0.1.14.0</p>
+
+<svg viewBox="0 0 960 700" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <!-- Gradients -->
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e1b4b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="agent-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#3730a3"/>
+    </linearGradient>
+    <linearGradient id="comp-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0e7490"/>
+      <stop offset="100%" stop-color="#0c4a6e"/>
+    </linearGradient>
+    <linearGradient id="plan-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#065f46"/>
+      <stop offset="100%" stop-color="#022c22"/>
+    </linearGradient>
+    <linearGradient id="exec-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#92400e"/>
+      <stop offset="100%" stop-color="#451a03"/>
+    </linearGradient>
+    <linearGradient id="odoo-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="audit-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4a044e"/>
+      <stop offset="100%" stop-color="#2e1065"/>
+    </linearGradient>
+    <!-- Arrow marker -->
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-cyan" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#22d3ee"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#fb923c"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#a78bfa"/>
+    </marker>
+    <marker id="arrow-violet" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#c084fc"/>
+    </marker>
+    <filter id="glow">
+      <feGaussianBlur stdDeviation="2" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- Background -->
+  <rect width="960" height="700" fill="url(#bg-grad)" rx="12"/>
+
+  <!-- ═══════════════════════════════════════════
+       LAYER 0: Agent Clients (top)
+  ═══════════════════════════════════════════ -->
+  <rect x="20" y="16" width="920" height="92" rx="8" fill="#1e1b4b" stroke="#4f46e5" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="36" y="36" font-size="10" fill="#818cf8" font-weight="600" letter-spacing="0.08em">AGENT CLIENTS</text>
+
+  <!-- Claude -->
+  <rect x="50" y="44" width="120" height="48" rx="6" fill="url(#agent-grad)" filter="url(#glow)"/>
+  <text x="110" y="64" font-size="12" fill="#e0e7ff" font-weight="700" text-anchor="middle">Claude</text>
+  <text x="110" y="80" font-size="9.5" fill="#a5b4fc" text-anchor="middle">Interactive chat</text>
+
+  <!-- Wany -->
+  <rect x="200" y="44" width="120" height="48" rx="6" fill="url(#agent-grad)" filter="url(#glow)"/>
+  <text x="260" y="64" font-size="12" fill="#e0e7ff" font-weight="700" text-anchor="middle">Wany</text>
+  <text x="260" y="80" font-size="9.5" fill="#a5b4fc" text-anchor="middle">Business assistant</text>
+
+  <!-- GEAI -->
+  <rect x="350" y="44" width="120" height="48" rx="6" fill="url(#agent-grad)" filter="url(#glow)"/>
+  <text x="410" y="64" font-size="12" fill="#e0e7ff" font-weight="700" text-anchor="middle">GEAI</text>
+  <text x="410" y="80" font-size="9.5" fill="#a5b4fc" text-anchor="middle">Enterprise agents</text>
+
+  <!-- Custom agents -->
+  <rect x="500" y="44" width="130" height="48" rx="6" fill="url(#agent-grad)" filter="url(#glow)"/>
+  <text x="565" y="64" font-size="12" fill="#e0e7ff" font-weight="700" text-anchor="middle">Custom Agent</text>
+  <text x="565" y="80" font-size="9.5" fill="#a5b4fc" text-anchor="middle">Any MCP client</text>
+
+  <!-- Human operator -->
+  <rect x="660" y="44" width="130" height="48" rx="6" fill="#312e81" stroke="#6366f1" stroke-width="1"/>
+  <text x="725" y="64" font-size="12" fill="#e0e7ff" font-weight="700" text-anchor="middle">👤 Operator</text>
+  <text x="725" y="80" font-size="9.5" fill="#a5b4fc" text-anchor="middle">Approval UI / backend</text>
+
+  <!-- Company as Code -->
+  <rect x="820" y="44" width="100" height="48" rx="6" fill="#1e1b4b" stroke="#818cf8" stroke-width="1"/>
+  <text x="870" y="62" font-size="10.5" fill="#c7d2fe" font-weight="600" text-anchor="middle">company.yaml</text>
+  <text x="870" y="78" font-size="9" fill="#818cf8" text-anchor="middle">Company as Code</text>
+
+  <!-- ═══════════════════════════════════════════
+       MCP TRANSPORT BAND
+  ═══════════════════════════════════════════ -->
+  <rect x="20" y="124" width="920" height="36" rx="6" fill="#1e1b4b" stroke="#6366f1" stroke-width="1"/>
+  <text x="480" y="138" font-size="10" fill="#a5b4fc" font-weight="600" text-anchor="middle" letter-spacing="0.06em">MCP TRANSPORT  (stdio / Cloudflare SSE Worker)  ·  Bearer Token  ·  X-Agentic-Profile  ·  Permission Profiles: executive / ops / finance / admin</text>
+  <text x="480" y="152" font-size="9" fill="#6366f1" text-anchor="middle">scripts/mcp-server.js  ·  workers/mcp-proxy  ·  11 typed MCP tools</text>
+
+  <!-- ═══════════════════════════════════════════
+       LAYER 1: Comprehension (Understand)
+  ═══════════════════════════════════════════ -->
+  <rect x="20" y="174" width="920" height="108" rx="8" fill="#0c4a6e" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="36" y="194" font-size="10" fill="#67e8f9" font-weight="600" letter-spacing="0.08em">LAYER 1 · COMPREHENSION  (read-only, risk=low, no approval)</text>
+
+  <!-- business_snapshot -->
+  <rect x="38" y="202" width="148" height="64" rx="6" fill="url(#comp-grad)"/>
+  <text x="112" y="220" font-size="10.5" fill="#7dd3fc" font-weight="700" text-anchor="middle">business_snapshot</text>
+  <text x="112" y="235" font-size="9" fill="#bae6fd" text-anchor="middle">ERP model counts</text>
+  <text x="112" y="248" font-size="9" fill="#bae6fd" text-anchor="middle">trend memory</text>
+  <text x="112" y="261" font-size="9" fill="#bae6fd" text-anchor="middle">risk signals</text>
+
+  <!-- business_events -->
+  <rect x="200" y="202" width="148" height="64" rx="6" fill="url(#comp-grad)"/>
+  <text x="274" y="220" font-size="10.5" fill="#7dd3fc" font-weight="700" text-anchor="middle">business_events</text>
+  <text x="274" y="235" font-size="9" fill="#bae6fd" text-anchor="middle">CRM · Sales · Stock</text>
+  <text x="274" y="248" font-size="9" fill="#bae6fd" text-anchor="middle">Accounting · Projects</text>
+  <text x="274" y="261" font-size="9" fill="#bae6fd" text-anchor="middle">normalized deltas</text>
+
+  <!-- business_cockpit -->
+  <rect x="362" y="202" width="148" height="64" rx="6" fill="url(#comp-grad)"/>
+  <text x="436" y="220" font-size="10.5" fill="#7dd3fc" font-weight="700" text-anchor="middle">business_cockpit</text>
+  <text x="436" y="235" font-size="9" fill="#bae6fd" text-anchor="middle">Revenue · Pipeline</text>
+  <text x="436" y="248" font-size="9" fill="#bae6fd" text-anchor="middle">Cash · Inventory risk</text>
+  <text x="436" y="261" font-size="9" fill="#bae6fd" text-anchor="middle">Delivery risk</text>
+
+  <!-- capabilities -->
+  <rect x="524" y="202" width="148" height="64" rx="6" fill="url(#comp-grad)"/>
+  <text x="598" y="220" font-size="10.5" fill="#7dd3fc" font-weight="700" text-anchor="middle">capabilities</text>
+  <text x="598" y="235" font-size="9" fill="#bae6fd" text-anchor="middle">Installed modules</text>
+  <text x="598" y="248" font-size="9" fill="#bae6fd" text-anchor="middle">Allowed operations</text>
+  <text x="598" y="261" font-size="9" fill="#bae6fd" text-anchor="middle">Guardrail flags</text>
+
+  <!-- okf_bundle -->
+  <rect x="686" y="202" width="148" height="64" rx="6" fill="url(#comp-grad)"/>
+  <text x="760" y="220" font-size="10.5" fill="#7dd3fc" font-weight="700" text-anchor="middle">okf_bundle</text>
+  <text x="760" y="235" font-size="9" fill="#bae6fd" text-anchor="middle">OKF v0.1 Markdown</text>
+  <text x="760" y="248" font-size="9" fill="#bae6fd" text-anchor="middle">Business knowledge graph</text>
+  <text x="760" y="261" font-size="9" fill="#bae6fd" text-anchor="middle">okf-export/viewer/</text>
+
+  <!-- ═══════════════════════════════════════════
+       LAYER 2: Planning
+  ═══════════════════════════════════════════ -->
+  <rect x="20" y="296" width="560" height="100" rx="8" fill="#022c22" stroke="#34d399" stroke-width="1.5"/>
+  <text x="36" y="316" font-size="10" fill="#6ee7b7" font-weight="600" letter-spacing="0.08em">LAYER 2 · PLANNING  (never executes)</text>
+
+  <!-- action_plan -->
+  <rect x="38" y="324" width="220" height="60" rx="6" fill="url(#plan-grad)"/>
+  <text x="148" y="342" font-size="10.5" fill="#6ee7b7" font-weight="700" text-anchor="middle">action_plan</text>
+  <text x="148" y="357" font-size="9" fill="#a7f3d0" text-anchor="middle">Natural language → typed ops</text>
+  <text x="148" y="370" font-size="9" fill="#a7f3d0" text-anchor="middle">Risk classification · rollback hints</text>
+
+  <!-- risk_classification -->
+  <rect x="274" y="324" width="220" height="60" rx="6" fill="url(#plan-grad)"/>
+  <text x="384" y="342" font-size="10.5" fill="#6ee7b7" font-weight="700" text-anchor="middle">risk_classification</text>
+  <text x="384" y="357" font-size="9" fill="#a7f3d0" text-anchor="middle">low · medium · high · financial</text>
+  <text x="384" y="370" font-size="9" fill="#a7f3d0" text-anchor="middle">destructive · requires_approval</text>
+
+  <!-- ═══════════════════════════════════════════
+       LAYER 3: Approval + Execution
+  ═══════════════════════════════════════════ -->
+  <rect x="596" y="296" width="344" height="100" rx="8" fill="#451a03" stroke="#fb923c" stroke-width="1.5"/>
+  <text x="612" y="316" font-size="10" fill="#fdba74" font-weight="600" letter-spacing="0.08em">LAYER 3 · APPROVAL + EXECUTION</text>
+
+  <!-- approval_requests -->
+  <rect x="612" y="324" width="148" height="60" rx="6" fill="url(#exec-grad)"/>
+  <text x="686" y="342" font-size="10.5" fill="#fdba74" font-weight="700" text-anchor="middle">approval_requests</text>
+  <text x="686" y="357" font-size="9" fill="#fed7aa" text-anchor="middle">AHR-... durable queue</text>
+  <text x="686" y="370" font-size="9" fill="#fed7aa" text-anchor="middle">pending/approved/consumed</text>
+
+  <!-- execute_plan -->
+  <rect x="774" y="324" width="148" height="60" rx="6" fill="url(#exec-grad)"/>
+  <text x="848" y="342" font-size="10.5" fill="#fdba74" font-weight="700" text-anchor="middle">execute_plan</text>
+  <text x="848" y="357" font-size="9" fill="#fed7aa" text-anchor="middle">Atomic · savepoint</text>
+  <text x="848" y="370" font-size="9" fill="#fed7aa" text-anchor="middle">AHR ref required (med/high)</text>
+
+  <!-- ═══════════════════════════════════════════
+       SAFETY / AUDIT BAND
+  ═══════════════════════════════════════════ -->
+  <rect x="20" y="412" width="920" height="76" rx="8" fill="#2e1065" stroke="#c084fc" stroke-width="1.5"/>
+  <text x="36" y="432" font-size="10" fill="#d8b4fe" font-weight="600" letter-spacing="0.08em">SAFETY + AUDIT  (cross-cutting)</text>
+
+  <!-- audit_logs -->
+  <rect x="38" y="440" width="180" height="40" rx="6" fill="url(#audit-grad)"/>
+  <text x="128" y="456" font-size="10.5" fill="#d8b4fe" font-weight="700" text-anchor="middle">audit_logs</text>
+  <text x="128" y="470" font-size="9" fill="#e9d5ff" text-anchor="middle">Every API call · 90-day retention</text>
+
+  <!-- agentic.request.log -->
+  <rect x="234" y="440" width="180" height="40" rx="6" fill="url(#audit-grad)"/>
+  <text x="324" y="456" font-size="10.5" fill="#d8b4fe" font-weight="700" text-anchor="middle">agentic.request.log</text>
+  <text x="324" y="470" font-size="9" fill="#e9d5ff" text-anchor="middle">Odoo model · payload + response</text>
+
+  <!-- Previous values -->
+  <rect x="430" y="440" width="180" height="40" rx="6" fill="url(#audit-grad)"/>
+  <text x="520" y="456" font-size="10.5" fill="#d8b4fe" font-weight="700" text-anchor="middle">Rollback Hints</text>
+  <text x="520" y="470" font-size="9" fill="#e9d5ff" text-anchor="middle">Previous field values captured</text>
+
+  <!-- Permission profiles -->
+  <rect x="626" y="440" width="180" height="40" rx="6" fill="url(#audit-grad)"/>
+  <text x="716" y="456" font-size="10.5" fill="#d8b4fe" font-weight="700" text-anchor="middle">Permission Profiles</text>
+  <text x="716" y="470" font-size="9" fill="#e9d5ff" text-anchor="middle">executive · ops · finance · admin</text>
+
+  <!-- Risk flags -->
+  <rect x="822" y="440" width="100" height="40" rx="6" fill="url(#audit-grad)"/>
+  <text x="872" y="456" font-size="10.5" fill="#d8b4fe" font-weight="700" text-anchor="middle">Risk Flags</text>
+  <text x="872" y="470" font-size="9" fill="#e9d5ff" text-anchor="middle">financial · destructive</text>
+
+  <!-- ═══════════════════════════════════════════
+       LAYER 4: Odoo 19.0 Core
+  ═══════════════════════════════════════════ -->
+  <rect x="20" y="502" width="920" height="116" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.5"/>
+  <text x="36" y="522" font-size="10" fill="#94a3b8" font-weight="600" letter-spacing="0.08em">ODOO 19.0 CORE  ·  custom_addons/agentic_headless</text>
+
+  <!-- Odoo models row -->
+  <rect x="38" y="530" width="130" height="78" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="103" y="548" font-size="10" fill="#94a3b8" font-weight="600" text-anchor="middle">CRM</text>
+  <text x="103" y="562" font-size="9" fill="#64748b" text-anchor="middle">crm.lead</text>
+  <text x="103" y="575" font-size="9" fill="#64748b" text-anchor="middle">pipeline · stages</text>
+
+  <rect x="182" y="530" width="130" height="78" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="247" y="548" font-size="10" fill="#94a3b8" font-weight="600" text-anchor="middle">Sales</text>
+  <text x="247" y="562" font-size="9" fill="#64748b" text-anchor="middle">sale.order</text>
+  <text x="247" y="575" font-size="9" fill="#64748b" text-anchor="middle">quotations · revenue</text>
+
+  <rect x="326" y="530" width="130" height="78" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="391" y="548" font-size="10" fill="#94a3b8" font-weight="600" text-anchor="middle">Inventory</text>
+  <text x="391" y="562" font-size="9" fill="#64748b" text-anchor="middle">stock.move</text>
+  <text x="391" y="575" font-size="9" fill="#64748b" text-anchor="middle">products · deliveries</text>
+
+  <rect x="470" y="530" width="130" height="78" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="535" y="548" font-size="10" fill="#94a3b8" font-weight="600" text-anchor="middle">Accounting</text>
+  <text x="535" y="562" font-size="9" fill="#64748b" text-anchor="middle">account.move</text>
+  <text x="535" y="575" font-size="9" fill="#64748b" text-anchor="middle">receivables · payables</text>
+
+  <rect x="614" y="530" width="130" height="78" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="679" y="548" font-size="10" fill="#94a3b8" font-weight="600" text-anchor="middle">Projects</text>
+  <text x="679" y="562" font-size="9" fill="#64748b" text-anchor="middle">project.task</text>
+  <text x="679" y="575" font-size="9" fill="#64748b" text-anchor="middle">milestones · status</text>
+
+  <!-- Agentic models -->
+  <rect x="758" y="530" width="164" height="78" rx="6" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+  <text x="840" y="548" font-size="10" fill="#94a3b8" font-weight="600" text-anchor="middle">Agentic Models</text>
+  <text x="840" y="562" font-size="9" fill="#64748b" text-anchor="middle">agentic.request.log</text>
+  <text x="840" y="575" font-size="9" fill="#64748b" text-anchor="middle">agentic.approval.request</text>
+  <text x="840" y="588" font-size="9" fill="#64748b" text-anchor="middle">PostgreSQL · Docker</text>
+
+  <!-- Version badge -->
+  <rect x="855" y="503" width="80" height="20" rx="4" fill="#1e293b"/>
+  <text x="895" y="516" font-size="9" fill="#475569" text-anchor="middle">v19.0.1.14.0</text>
+
+  <!-- ═══════════════════════════════════════════
+       ARROWS — agent clients → MCP
+  ═══════════════════════════════════════════ -->
+  <!-- Claude -->
+  <line x1="110" y1="92" x2="110" y2="122" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <!-- Wany -->
+  <line x1="260" y1="92" x2="260" y2="122" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <!-- GEAI -->
+  <line x1="410" y1="92" x2="410" y2="122" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <!-- Custom -->
+  <line x1="565" y1="92" x2="565" y2="122" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <!-- Operator direct -->
+  <line x1="725" y1="92" x2="725" y2="122" stroke="#818cf8" stroke-width="1.2" stroke-dasharray="3 2" marker-end="url(#arrow-violet)"/>
+
+  <!-- MCP → comprehension layer -->
+  <line x1="112" y1="160" x2="112" y2="172" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrow-cyan)"/>
+  <line x1="274" y1="160" x2="274" y2="172" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrow-cyan)"/>
+  <line x1="436" y1="160" x2="436" y2="172" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrow-cyan)"/>
+  <line x1="598" y1="160" x2="598" y2="172" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrow-cyan)"/>
+  <line x1="760" y1="160" x2="760" y2="172" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrow-cyan)"/>
+
+  <!-- MCP → planning -->
+  <line x1="148" y1="160" x2="148" y2="322" stroke="#34d399" stroke-width="1.5" stroke-dasharray="4 2" marker-end="url(#arrow-green)"/>
+  <line x1="384" y1="160" x2="384" y2="322" stroke="#34d399" stroke-width="1.5" stroke-dasharray="4 2" marker-end="url(#arrow-green)"/>
+
+  <!-- MCP → approval/execution -->
+  <line x1="686" y1="160" x2="686" y2="322" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="4 2" marker-end="url(#arrow-orange)"/>
+  <line x1="848" y1="160" x2="848" y2="322" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="4 2" marker-end="url(#arrow-orange)"/>
+
+  <!-- action_plan → approval (requires review) -->
+  <path d="M 500,354 C 560,354 560,354 610,354" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="5 2" fill="none" marker-end="url(#arrow-orange)"/>
+  <text x="554" y="347" font-size="8" fill="#fb923c" text-anchor="middle">requires approval</text>
+
+  <!-- Layers → audit band -->
+  <line x1="200" y1="282" x2="200" y2="410" stroke="#c084fc" stroke-width="1" stroke-dasharray="3 2" marker-end="url(#arrow-violet)"/>
+  <line x1="640" y1="282" x2="640" y2="410" stroke="#c084fc" stroke-width="1" stroke-dasharray="3 2" marker-end="url(#arrow-violet)"/>
+  <line x1="848" y1="396" x2="848" y2="410" stroke="#c084fc" stroke-width="1.2" marker-end="url(#arrow-violet)"/>
+
+  <!-- Audit → Odoo core -->
+  <line x1="480" y1="488" x2="480" y2="500" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Comprehension → Odoo core -->
+  <line x1="112" y1="282" x2="112" y2="528" stroke="#475569" stroke-width="1" stroke-dasharray="3 2" marker-end="url(#arrow)"/>
+
+  <!-- Execution → Odoo core -->
+  <line x1="848" y1="396" x2="840" y2="528" stroke="#fb923c" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+
+  <!-- Title watermark -->
+  <text x="20" y="692" font-size="9" fill="#1e293b">Odoo Agentic Headless · github.com/gmilano/odoo-agentic-headless · 2026</text>
+</svg>
+
+<div class="legend">
+  <span class="legend-item"><span class="legend-dot" style="background:#4f46e5"></span> Agent clients</span>
+  <span class="legend-item"><span class="legend-dot" style="background:#0891b2"></span> Comprehension (read-only)</span>
+  <span class="legend-item"><span class="legend-dot" style="background:#059669"></span> Planning (never executes)</span>
+  <span class="legend-item"><span class="legend-dot" style="background:#b45309"></span> Approval + Execution</span>
+  <span class="legend-item"><span class="legend-dot" style="background:#7c3aed"></span> Safety + Audit</span>
+  <span class="legend-item"><span class="legend-dot" style="background:#334155"></span> Odoo 19.0 Core</span>
+</div>
+</body>
+</html>
