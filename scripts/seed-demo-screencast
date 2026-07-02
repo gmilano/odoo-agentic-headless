@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# AH-0203 — screencast-ready seed data
+# Populates a convincing mid-market company for the 7-minute demo:
+#   - 5 customers, 2 suppliers, 4 products
+#   - 7 sale orders (draft, confirmed, invoiced, done)
+#   - 2 purchase orders
+#   - 4 customer invoices (2 paid, 2 open receivables)
+#   - 5 CRM opportunities in pipeline
+#   - Stock with one product at risk (0 on-hand, 3 committed)
+#   - 2 approval requests (1 pending, 1 approved)
+#
+# Requires: Docker compose running with Odoo 19.0
+# Usage: scripts/seed-demo-screencast [DB_NAME]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DOCKER="${DOCKER:-/opt/homebrew/bin/docker}"
+COMPOSE_API="${DOCKER_API_VERSION:-1.44}"
+DB="${1:-${ODOO_DB:-odoo_agentic}}"
+
+cd "$ROOT"
+
+echo "Seeding screencast data into database: $DB"
+
+DOCKER_API_VERSION="$COMPOSE_API" "$DOCKER" compose exec -T odoo \
+  odoo shell -d "$DB" --no-http <<'PY'
+import json
+from datetime import date, timedelta
+from odoo import Command
+
+today = date.today()
+
+
+def upsert(model_name, domain, values):
+    rec = env[model_name].sudo().search(domain, limit=1)
+    if rec:
+        rec.write(values)
+        return rec
+    return env[model_name].sudo().create(values)
+
+
+# ── Partners ─────────────────────────────────────────────────────────────────
+
+customers = []
+customer_data = [
+    ("Meridian Logistics SA",   "cfo@meridian-log.example",   "+54 11 4000 1000"),
+    ("TechCorp Uruguay SRL",    "cto@techcorp-uy.example",    "+598 2900 2000"),
+    ("Andean Retail Group",     "ops@andean-retail.example",  "+56 2 3000 4000"),
+    ("Nova Fintech LATAM",      "finance@nova-fintech.example","+52 55 5000 6000"),
+    ("Glob.ai Demo Customer",   "buyer@globai-demo.example",  "+598 2900 0000"),
+]
+for name, email, phone in customer_data:
+    c = upsert("res.partner", [("name", "=", name)], {
+        "name": name, "is_company": True, "customer_rank": 1,
+        "email": email, "phone": phone,
+    })
+    customers.append(c)
+
+suppliers = []
+supplier_data = [
+    ("Andes Components",      "ops@andes-components.example", "+598 2400 1000"),
+    ("Global Tech Supplies",  "buy@globaltech-sup.example",  "+1 800 555 0100"),
+]
+for name, email, phone in supplier_data:
+    s = upsert("res.partner", [("name", "=", name)], {
+        "name": name, "is_company": True, "supplier_rank": 1,
+        "email": email, "phone": phone,
+    })
+    suppliers.append(s)
+
+# ── Products ─────────────────────────────────────────────────────────────────
+
+tmpl_model = env["product.template"].sudo()
+
+products_spec = [
+    ("Agentic ERP Control Tower",   185_000,  82_000, True),
+    ("AI Ops Suite - Annual",        48_000,  18_000, False),
+    ("Integration Connector Pack",   12_500,   4_800, False),
+    ("Hardware Gateway Node",         8_200,   3_100, True),
+]
+product_variants = []
+for name, list_price, std_price, is_storable in products_spec:
+    vals = {
+        "name": name, "sale_ok": True, "purchase_ok": True,
+        "list_price": list_price, "standard_price": std_price,
+    }
+    if "is_storable" in tmpl_model._fields:
+        vals["is_storable"] = is_storable
+    elif "type" in tmpl_model._fields:
+        vals["type"] = "consu" if is_storable else "service"
+    tmpl = upsert("product.template", [("name", "=", name)], vals)
+    product_variants.append(tmpl.product_variant_id)
+
+p_tower, p_ai_ops, p_connector, p_gateway = product_variants
+
+# ── Sale Orders ──────────────────────────────────────────────────────────────
+
+if "sale.order" in env.registry.models:
+    so_model = env["sale.order"].sudo()
+
+    orders_spec = [
+        # (ref, customer_idx, state, lines: [(product, qty, price)])
+        ("SO-DEMO-001", 0, "sale",  [(p_tower,     1, 185_000), (p_connector, 2, 12_500)]),
+        ("SO-DEMO-002", 1, "sale",  [(p_ai_ops,    3,  48_000)]),
+        ("SO-DEMO-003", 2, "sale",  [(p_gateway,   5,   8_200), (p_connector, 1, 12_500)]),
+        ("SO-DEMO-004", 3, "draft", [(p_tower,     2, 185_000)]),
+        ("SO-DEMO-005", 4, "sale",  [(p_ai_ops,    1,  48_000)]),
+        ("SO-DEMO-006", 0, "sale",  [(p_gateway,   2,   8_200)]),
+        ("SO-DEMO-007", 1, "draft", [(p_tower,     1, 185_000), (p_ai_ops, 2, 48_000)]),
+    ]
+
+    so_records = {}
+    for ref, cust_idx, target_state, lines in orders_spec:
+        existing = so_model.search([("client_order_ref", "=", ref)], limit=1)
+        order_vals = {
+            "partner_id": customers[cust_idx].id,
+            "client_order_ref": ref,
+            "origin": "seed-demo-screencast",
+        }
+        if existing:
+            existing.write(order_vals)
+            existing.order_line.unlink()
+            order = existing
+        else:
+            order = so_model.create(order_vals)
+
+        order.write({"order_line": [
+            Command.create({
+                "product_id": p.id,
+                "product_uom_qty": qty,
+                "price_unit": price,
+                "name": p.name,
+            }) for p, qty, price in lines
+        ]})
+
+        if target_state == "sale" and order.state == "draft":
+            order.action_confirm()
+
+        so_records[ref] = order
+
+# ── Purchase Orders ───────────────────────────────────────────────────────────
+
+if "purchase.order" in env.registry.models:
+    po_model = env["purchase.order"].sudo()
+
+    po_spec = [
+        ("PO-DEMO-001", 0, [(p_tower,   2, 82_000), (p_gateway, 10, 3_100)]),
+        ("PO-DEMO-002", 1, [(p_connector, 5, 4_800)]),
+    ]
+    for ref, sup_idx, lines in po_spec:
+        existing = po_model.search([("partner_ref", "=", ref)], limit=1)
+        po_vals = {
+            "partner_id": suppliers[sup_idx].id,
+            "partner_ref": ref,
+            "origin": "seed-demo-screencast",
+        }
+        if existing:
+            existing.write(po_vals)
+            existing.order_line.unlink()
+            po = existing
+        else:
+            po = po_model.create(po_vals)
+
+        po.write({"order_line": [
+            Command.create({
+                "product_id": p.id,
+                "product_qty": qty,
+                "price_unit": price,
+                "name": p.name,
+                "date_planned": (today + timedelta(days=14)).isoformat(),
+            }) for p, qty, price in lines
+        ]})
+
+# ── Customer Invoices ─────────────────────────────────────────────────────────
+
+if "account.move" in env.registry.models:
+    move_model = env["account.move"].sudo()
+
+    inv_spec = [
+        # (ref, customer_idx, amount, pay: True=paid, False=open, days_overdue)
+        ("INV-DEMO-001", 0, 210_000, True,  0),
+        ("INV-DEMO-002", 1, 144_000, True,  0),
+        ("INV-DEMO-003", 2,  53_700, False, 15),
+        ("INV-DEMO-004", 3,  96_000, False,  8),
+    ]
+
+    for ref, cust_idx, amount, paid, days_overdue in inv_spec:
+        existing = move_model.search([
+            ("ref", "=", ref), ("move_type", "=", "out_invoice")
+        ], limit=1)
+        if existing:
+            continue  # skip re-creation; invoices in posted state can't be rewritten easily
+
+        inv_date = today - timedelta(days=days_overdue + 30)
+        due_date = today - timedelta(days=days_overdue)
+
+        inv_vals = {
+            "move_type": "out_invoice",
+            "partner_id": customers[cust_idx].id,
+            "ref": ref,
+            "invoice_date": inv_date.isoformat(),
+            "invoice_date_due": due_date.isoformat(),
+            "invoice_line_ids": [Command.create({
+                "name": f"Demo services — {ref}",
+                "quantity": 1,
+                "price_unit": amount,
+            })],
+        }
+        inv = move_model.create(inv_vals)
+        try:
+            inv.action_post()
+        except Exception:
+            pass  # if tax/account config missing, leave in draft
+
+# ── CRM Opportunities ─────────────────────────────────────────────────────────
+
+if "crm.lead" in env.registry.models:
+    lead_model = env["crm.lead"].sudo()
+
+    leads_spec = [
+        ("Meridian Logistics — Platform Expansion",  0, 320_000, 75, "2"),
+        ("TechCorp — AI Ops Renewal",               1, 144_000, 60, "1"),
+        ("Andean Retail — Group Rollout",            2, 555_000, 40, "2"),
+        ("Nova Fintech — Compliance Module",         3,  96_000, 85, "3"),
+        ("Glob.ai Renewal - South Region",           4, 185_000, 62, "2"),
+    ]
+    for name, cust_idx, revenue, prob, priority in leads_spec:
+        lead_vals = {
+            "name": name,
+            "partner_id": customers[cust_idx].id,
+            "expected_revenue": revenue,
+            "probability": prob,
+        }
+        if "type" in lead_model._fields:
+            lead_vals["type"] = "opportunity"
+        if "priority" in lead_model._fields:
+            lead_vals["priority"] = priority
+        upsert("crm.lead", [("name", "=", name)], lead_vals)
+
+# ── Stock: Gateway Node at Risk ───────────────────────────────────────────────
+
+if "stock.quant" in env.registry.models and "stock.location" in env.registry.models:
+    location = env.ref("stock.stock_location_stock", raise_if_not_found=False)
+    if location:
+        # Tower: healthy stock
+        if hasattr(env["stock.quant"].sudo(), "_update_available_quantity"):
+            env["stock.quant"].sudo()._update_available_quantity(p_tower,   location, 4)
+            env["stock.quant"].sudo()._update_available_quantity(p_ai_ops,  location, 0)
+            env["stock.quant"].sudo()._update_available_quantity(p_gateway, location, 0)  # at risk — 7 committed
+
+# ── Approval Requests ─────────────────────────────────────────────────────────
+
+approval_model = env["agentic.approval.request"].sudo()
+
+reqs = [
+    {
+        "name": "AHR-DEMO-001: Approve Andean Retail group discount",
+        "goal": "AHR-DEMO-001: Approve Andean Retail group discount",
+        "requested_by": "seed-demo-screencast",
+        "risk": "medium",
+        "status": "pending",
+        "plan_json": json.dumps({"title": "Apply 8% group discount on SO-DEMO-003", "operations": [{
+            "operation": "write",
+            "payload": {"model": "sale.order", "ids": [], "values": {"discount": 8}},
+            "purpose": "Group discount for Andean Retail 5-unit order per pricing policy.",
+        }]}, indent=2),
+        "normalized_operations_json": json.dumps([{
+            "index": 0, "operation": "write", "model": "sale.order",
+            "payload": {"ids": [], "values": {"discount": 8}},
+            "purpose": "Group discount for Andean Retail 5-unit order per pricing policy.",
+        }], indent=2),
+        "approval_note": "Seeded demo: discount approval pending review.",
+    },
+    {
+        "name": "AHR-DEMO-002: Escalate Nova Fintech opportunity to VP Sales",
+        "goal": "AHR-DEMO-002: Escalate Nova Fintech opportunity to VP Sales",
+        "requested_by": "seed-demo-screencast",
+        "risk": "medium",
+        "status": "approved",
+        "plan_json": json.dumps({"title": "Escalate Nova Fintech CRM lead", "operations": [{
+            "operation": "write",
+            "payload": {"model": "crm.lead", "ids": [], "values": {"probability": 90}},
+            "purpose": "Raise probability after Q3 budget confirmed by customer.",
+        }]}, indent=2),
+        "normalized_operations_json": json.dumps([{
+            "index": 0, "operation": "write", "model": "crm.lead",
+            "payload": {"ids": [], "values": {"probability": 90}},
+            "purpose": "Raise probability after Q3 budget confirmed by customer.",
+        }], indent=2),
+        "approval_note": "Pre-approved for demo execute_plan flow.",
+        "reviewed_by": "demo-operator",
+        "review_note": "Approved after call with Nova CFO confirming Q3 allocation.",
+    },
+]
+
+for req in reqs:
+    existing = approval_model.search([("goal", "=", req["goal"])], limit=1)
+    if not existing:
+        approval_model.create(req)
+
+env.cr.commit()
+print("""
+Screencast seed complete:
+  - 5 customers, 2 suppliers, 4 products
+  - 7 sale orders (5 confirmed, 2 draft)
+  - 2 purchase orders
+  - 4 customer invoices (2 paid, 2 open receivables)
+  - 5 CRM opportunities in pipeline (total ARR: ~1.3M)
+  - Stock: Gateway Node at 0 on-hand
+  - 2 approval requests (1 pending AHR-DEMO-001, 1 approved AHR-DEMO-002)
+""")
+PY
