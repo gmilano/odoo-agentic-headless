@@ -798,7 +798,8 @@ class AgenticHeadlessController(http.Controller):
             "allowed_operations": ALLOWED_OPERATIONS,
             "risky_operations": RISKY_OPERATIONS,
             "guardrails": {
-                "authentication": "Bearer token via AGENTIC_HEADLESS_API_KEY",
+                "authentication": "Bearer token — key-bound profile" if parse_api_key_map() else "Bearer token via AGENTIC_HEADLESS_API_KEY",
+                "key_bound_profiles": bool(parse_api_key_map()),
                 "private_methods_blocked": True,
                 "max_search_read_limit": MAX_LIMIT,
                 "audit_log_model": model_exists("agentic.request.log"),
@@ -813,12 +814,12 @@ class AgenticHeadlessController(http.Controller):
                 "active_profile": active_profile_name(),
                 "default_profile": DEFAULT_PROFILE,
                 "available": sorted(PERMISSION_PROFILES),
-                "selection_header": "X-Agentic-Profile",
+                "mode": "key_bound" if parse_api_key_map() else "header",
+                "selection_header": "X-Agentic-Profile (ignored in key-bound mode)" if parse_api_key_map() else "X-Agentic-Profile",
                 "endpoint": "/agentic/v1/permission_profiles",
             },
             "next_safety_gaps": [
                 "Promote execute_plan rollback payloads into approval requests for reviewed reversal workflows.",
-                "Bind permission profiles to distinct API keys instead of a request header so callers cannot self-escalate.",
             ],
         })
 
@@ -839,6 +840,7 @@ class AgenticHeadlessController(http.Controller):
         if error:
             return error
 
+        key_bound = bool(parse_api_key_map())
         return json_response({
             "ok": True,
             "active_profile": {
@@ -849,10 +851,13 @@ class AgenticHeadlessController(http.Controller):
                 "allow_financial": profile["allow_financial"],
             },
             "default_profile": DEFAULT_PROFILE,
+            "mode": "key_bound" if key_bound else "header",
             "selection": {
-                "header": "X-Agentic-Profile",
-                "env": "AGENTIC_HEADLESS_PROFILE",
-                "precedence": "request header overrides env var; unset falls back to the default profile.",
+                "key_bound_mode": key_bound,
+                "header": "X-Agentic-Profile (ignored — profile locked to API key)" if key_bound else "X-Agentic-Profile",
+                "env": "AGENTIC_HEADLESS_PROFILE (ignored — profile locked to API key)" if key_bound else "AGENTIC_HEADLESS_PROFILE",
+                "precedence": "Profile locked to the API key presented (AGENTIC_HEADLESS_API_KEYS)." if key_bound else "Request header overrides env var; unset falls back to the default profile.",
+                "key_format": "AGENTIC_HEADLESS_API_KEYS=key1:executive,key2:ops,key3:finance,key4:admin",
             },
             "profiles": profile_directory(),
         })
@@ -1288,17 +1293,63 @@ class AgenticHeadlessController(http.Controller):
         })
 
 
+def parse_api_key_map():
+    """Parse AGENTIC_HEADLESS_API_KEYS into a ``{token: profile_name}`` dict.
+
+    Format: ``KEY1:profile,KEY2:profile,...``
+    Returns an empty dict when the env var is absent or empty (legacy mode).
+    """
+    raw = os.getenv("AGENTIC_HEADLESS_API_KEYS", "").strip()
+    if not raw:
+        return {}
+    result = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if ":" not in entry:
+            continue
+        token, profile = entry.split(":", 1)
+        token, profile = token.strip(), profile.strip().lower()
+        if token and profile:
+            result[token] = profile
+    return result
+
+
 def require_api_key():
+    """Authenticate the request bearer token.
+
+    Multi-key mode (AGENTIC_HEADLESS_API_KEYS=k1:executive,k2:ops,...):
+      The presented token must appear in the key map and its bound profile
+      must be a known permission profile.  The X-Agentic-Profile header is
+      ignored — the profile is locked to the key.
+
+    Legacy single-key mode (AGENTIC_HEADLESS_API_KEY=<secret>):
+      The presented token is compared against the single key.  The active
+      profile is then selected via X-Agentic-Profile / env / default.
+    """
+    header = request.httprequest.headers.get("Authorization", "")
+    token = header.removeprefix("Bearer ").strip()
+
+    key_map = parse_api_key_map()
+    if key_map:
+        if not token or token not in key_map:
+            return json_error("unauthorized", "Invalid or missing bearer token.", 401)
+        bound_profile = key_map[token]
+        if bound_profile not in PERMISSION_PROFILES:
+            known = ", ".join(sorted(PERMISSION_PROFILES))
+            return json_error(
+                "unknown_profile",
+                f"API key is bound to unknown profile '{bound_profile}'. Known profiles: {known}.",
+                503,
+            )
+        return None
+
     expected = os.getenv("AGENTIC_HEADLESS_API_KEY", "").strip()
     if not expected:
         return json_error(
             "api_key_not_configured",
-            "Set AGENTIC_HEADLESS_API_KEY before enabling the agentic API.",
+            "Set AGENTIC_HEADLESS_API_KEY or AGENTIC_HEADLESS_API_KEYS before enabling the agentic API.",
             503,
         )
-
-    header = request.httprequest.headers.get("Authorization", "")
-    token = header.removeprefix("Bearer ").strip()
     if token != expected:
         return json_error("unauthorized", "Invalid or missing bearer token.", 401)
     return None
@@ -1307,14 +1358,25 @@ def require_api_key():
 def resolve_active_profile():
     """Resolve the permission profile for this request.
 
-    Returns ``(name, profile_dict, error_response)``. ``error_response`` is a
-    JSON 403 when an unknown profile is requested; otherwise it is ``None``.
+    Returns ``(name, profile_dict, error_response)``.  ``error_response`` is a
+    JSON 403/503 response when the profile cannot be resolved; otherwise None.
+
+    In multi-key mode the profile is locked to the API key presented; the
+    X-Agentic-Profile header is ignored so callers cannot self-escalate.
+    In legacy single-key mode the header / env / default precedence applies.
     """
-    name = (
-        request.httprequest.headers.get("X-Agentic-Profile")
-        or os.getenv("AGENTIC_HEADLESS_PROFILE")
-        or DEFAULT_PROFILE
-    ).strip().lower()
+    key_map = parse_api_key_map()
+    if key_map:
+        header = request.httprequest.headers.get("Authorization", "")
+        token = header.removeprefix("Bearer ").strip()
+        name = key_map.get(token, DEFAULT_PROFILE)
+    else:
+        name = (
+            request.httprequest.headers.get("X-Agentic-Profile")
+            or os.getenv("AGENTIC_HEADLESS_PROFILE")
+            or DEFAULT_PROFILE
+        ).strip().lower()
+
     profile = PERMISSION_PROFILES.get(name)
     if not profile:
         known = ", ".join(sorted(PERMISSION_PROFILES))
@@ -1367,6 +1429,11 @@ def profile_directory():
 
 
 def active_profile_name():
+    key_map = parse_api_key_map()
+    if key_map:
+        header = request.httprequest.headers.get("Authorization", "")
+        token = header.removeprefix("Bearer ").strip()
+        return key_map.get(token, DEFAULT_PROFILE)
     return (
         request.httprequest.headers.get("X-Agentic-Profile")
         or os.getenv("AGENTIC_HEADLESS_PROFILE")
