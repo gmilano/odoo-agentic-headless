@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # demo-7min.sh — "Replace SAP Workflow from Claude in 7 Minutes"
-# Runs all 7 demo steps against a local Odoo instance seeded with seed-demo-company.
+# Runs all 7 demo steps against a local Odoo instance seeded with seed-demo-screencast.
 #
 # Usage:
 #   scripts/demo-7min.sh [--base URL] [--key TOKEN] [--step N]
@@ -43,7 +43,7 @@ else
   echo ""
   NOTE "Odoo may not be running. Start with:"
   NOTE "  DOCKER_API_VERSION=1.44 /opt/homebrew/bin/docker compose up -d"
-  NOTE "  scripts/seed-demo-company"
+  NOTE "  scripts/seed-demo-screencast"
   exit 1
 fi
 
@@ -223,5 +223,5 @@ fi
 echo ""
 printf '\033[1;32m══ Demo complete ══\033[0m\n'
 echo ""
-echo "Reset state:  scripts/seed-demo-company && docker compose restart odoo"
+echo "Reset state:  scripts/seed-demo-screencast && docker compose restart odoo"
 echo "Full script:  docs/DEMO_SCRIPT.md"

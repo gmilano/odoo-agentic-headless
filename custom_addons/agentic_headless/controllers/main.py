@@ -818,9 +818,7 @@ class AgenticHeadlessController(http.Controller):
                 "selection_header": "X-Agentic-Profile (ignored in key-bound mode)" if parse_api_key_map() else "X-Agentic-Profile",
                 "endpoint": "/agentic/v1/permission_profiles",
             },
-            "next_safety_gaps": [
-                "Promote execute_plan rollback payloads into approval requests for reviewed reversal workflows.",
-            ],
+            "next_safety_gaps": [],
         })
 
     @http.route(
@@ -1136,10 +1134,17 @@ class AgenticHeadlessController(http.Controller):
                 for operation in normalized:
                     results.append(execute_operation(operation))
                 if approval_request:
-                    approval_request.action_mark_consumed()
+                    hints = rollback_hints(normalized, results)
+                    approval_request.action_mark_consumed(
+                        execution_result_json=json.dumps({
+                            "executed_count": len(results),
+                            "rollback_hints": hints,
+                        }, default=str)
+                    )
         except ExecutionPlanError as error:
             return json_error(error.code, error.message, error.status)
 
+        hints = rollback_hints(normalized, results)
         return json_response({
             "ok": True,
             "approved": True,
@@ -1149,9 +1154,9 @@ class AgenticHeadlessController(http.Controller):
             "audit": {
                 "request_log": "This execute_plan request and response are captured in agentic.request.log.",
                 "rollback_scope": "Operations run inside one database savepoint; execution errors roll back this plan batch.",
-                "approval_request": serialize_approval_request(approval_request) if approval_request else None,
+                "approval_request": serialize_approval_request(approval_request, include_execution_result=True) if approval_request else None,
             },
-            "rollback_hints": rollback_hints(normalized, results),
+            "rollback_hints": hints,
         })
 
     @http.route(
@@ -2633,7 +2638,7 @@ def approval_request_domain(payload):
     return domain
 
 
-def serialize_approval_request(record, include_plan=False):
+def serialize_approval_request(record, include_plan=False, include_execution_result=False):
     if not record:
         return None
     item = {
@@ -2655,6 +2660,8 @@ def serialize_approval_request(record, include_plan=False):
             "approval_note": record.approval_note,
             "rejection_reason": record.rejection_reason,
         })
+    if include_execution_result or record.execution_result_json:
+        item["execution_result"] = parse_logged_json(record.execution_result_json)
     return item
 
 

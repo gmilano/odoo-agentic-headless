@@ -61,6 +61,7 @@ class AgenticApprovalRequest(models.Model):
     approved_by_id = fields.Many2one("res.users", readonly=True)
     approved_at = fields.Datetime(readonly=True)
     consumed_at = fields.Datetime(readonly=True)
+    execution_result_json = fields.Text(readonly=True)
 
     def action_open_mobile_review(self):
         self.ensure_one()
@@ -91,8 +92,11 @@ class AgenticApprovalRequest(models.Model):
     def action_cancel(self):
         self.write({"status": "cancelled"})
 
-    def action_mark_consumed(self):
-        self.write({
+    def action_mark_consumed(self, execution_result_json=None):
+        vals = {
             "status": "consumed",
             "consumed_at": fields.Datetime.now(),
-        })
+        }
+        if execution_result_json is not None:
+            vals["execution_result_json"] = execution_result_json
+        self.write(vals)
