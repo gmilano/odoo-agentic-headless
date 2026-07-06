@@ -56,6 +56,11 @@
                         <page string="Normalized Operations">
                             <field name="normalized_operations_json" widget="text"/>
                         </page>
+                        <page string="Execution &amp; Rollback" invisible="status != 'consumed'">
+                            <field name="rollback_checklist_html" widget="html" readonly="1"/>
+                            <separator string="Raw Execution Result"/>
+                            <field name="execution_result_json" widget="text" readonly="1"/>
+                        </page>
                         <page string="Review Notes">
                             <group>
                                 <field name="approval_note"/>

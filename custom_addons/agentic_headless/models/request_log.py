@@ -62,6 +62,18 @@ class AgenticApprovalRequest(models.Model):
     approved_at = fields.Datetime(readonly=True)
     consumed_at = fields.Datetime(readonly=True)
     execution_result_json = fields.Text(readonly=True)
+    rollback_checklist_html = fields.Html(
+        compute="_compute_rollback_checklist",
+        string="Rollback Checklist",
+        sanitize=False,
+    )
+
+    @api.depends("execution_result_json")
+    def _compute_rollback_checklist(self):
+        for record in self:
+            record.rollback_checklist_html = _render_rollback_checklist(
+                record.execution_result_json
+            )
 
     def action_open_mobile_review(self):
         self.ensure_one()
@@ -100,3 +112,76 @@ class AgenticApprovalRequest(models.Model):
         if execution_result_json is not None:
             vals["execution_result_json"] = execution_result_json
         self.write(vals)
+
+
+def _render_rollback_checklist(execution_result_json):
+    """Return an HTML checklist for operators from execution_result_json."""
+    if not execution_result_json:
+        return "<p style='color:#888;'>No execution result yet — plan has not been consumed.</p>"
+
+    try:
+        data = json.loads(execution_result_json)
+    except (ValueError, TypeError):
+        return "<p style='color:#c00;'>Could not parse execution result JSON.</p>"
+
+    hints = data.get("rollback_hints", [])
+    executed_count = data.get("executed_count", len(hints))
+
+    parts = [
+        "<div style='font-family:monospace;font-size:13px;'>",
+        f"<p><strong>Executed operations:</strong> {executed_count}</p>",
+        "<ul style='list-style:none;padding:0;'>",
+    ]
+
+    for hint in hints:
+        idx = hint.get("operation_index")
+        idx_label = f"Op #{idx}" if idx is not None else "Read-only"
+        hint_text = hint.get("hint", "")
+
+        created_model = hint.get("created_model")
+        created_id = hint.get("created_id")
+        updated_model = hint.get("updated_model")
+        updated_ids = hint.get("updated_ids", [])
+        previous_values = hint.get("previous_values", [])
+        rollback_plan = hint.get("rollback_plan")
+
+        li = [f"<li style='margin-bottom:14px;border-left:3px solid #adb5bd;padding-left:10px;'>"]
+        li.append(f"<strong>{idx_label}</strong> — {hint_text}<br/>")
+
+        if created_model and created_id is not None:
+            li.append(
+                f"<span style='color:#856404;'>&#9655; Created: "
+                f"<code>{created_model}</code> id={created_id}</span><br/>"
+                f"<span style='color:#555;'>To reverse: archive or delete record id={created_id} "
+                f"on <code>{created_model}</code> after a new approved request.</span>"
+            )
+
+        if updated_model and updated_ids:
+            ids_str = ", ".join(str(i) for i in updated_ids)
+            li.append(
+                f"<span style='color:#0f5132;'>&#9655; Updated: "
+                f"<code>{updated_model}</code> ids=[{ids_str}]</span><br/>"
+            )
+            if previous_values:
+                li.append("<details><summary style='cursor:pointer;color:#555;'>Previous values (expand to see reversal data)</summary><ul>")
+                for pv in previous_values:
+                    pv_id = pv.get("id")
+                    pv_vals = pv.get("values", {})
+                    li.append(f"<li>id={pv_id}: ")
+                    li.append(", ".join(
+                        f"<code>{k}</code>={json.dumps(v)}" for k, v in pv_vals.items()
+                    ))
+                    li.append("</li>")
+                li.append("</ul></details>")
+            if rollback_plan:
+                ops = rollback_plan.get("operations", [])
+                li.append(
+                    f"<span style='color:#842029;'>&#9888; Rollback plan: {len(ops)} write operation(s). "
+                    f"Submit as a new approved execute_plan to reverse.</span>"
+                )
+
+        li.append("</li>")
+        parts.append("".join(li))
+
+    parts += ["</ul>", "</div>"]
+    return "".join(parts)
