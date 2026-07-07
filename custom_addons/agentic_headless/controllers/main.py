@@ -102,6 +102,14 @@ ALLOWED_OPERATIONS = [
         "executes": False,
     },
     {
+        "name": "audit_query",
+        "endpoint": "/agentic/v1/audit_query",
+        "method": "POST",
+        "risk": "low",
+        "effect": "query_audit_trail_with_natural_language",
+        "executes": False,
+    },
+    {
         "name": "permission_profiles",
         "endpoint": "/agentic/v1/permission_profiles",
         "method": "GET|POST",
@@ -218,6 +226,7 @@ READ_PLAN_OPERATION_NAMES = {
     "risk_classification",
     "okf_bundle",
     "audit_logs",
+    "audit_query",
     "approval_requests",
     "permission_profiles",
 }
@@ -937,6 +946,48 @@ class AgenticHeadlessController(http.Controller):
             "ok": True,
             "database": getattr(request.env.cr, "dbname", None),
             "filters": audit_log_filter_summary(payload, domain, limit, offset, include_payloads),
+            "retention_policy": audit_log_retention_policy(log_model),
+            "count": len(logs),
+            "total_matching": log_model.search_count(domain),
+            "logs": [serialize_audit_log(log, include_payloads) for log in logs],
+        })
+
+    @http.route(
+        "/agentic/v1/audit_query",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def audit_query(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        if not model_exists("agentic.request.log") or not table_exists("agentic_request_log"):
+            return json_error("audit_log_unavailable", "The agentic.request.log model is not installed yet.", 503)
+
+        payload = read_json()
+        query_text = required_string(payload, "query")
+        if not query_text:
+            return json_error("query_required", "Provide a 'query' string describing what audit logs to retrieve.", 400)
+
+        limit = min(bounded_limit(payload.get("limit", 50)), MAX_AUDIT_LOG_LIMIT)
+        include_payloads = optional_bool(payload.get("include_payloads")) or False
+
+        parsed = parse_natural_language_query(query_text)
+        domain = parsed["domain"]
+
+        log_model = request.env["agentic.request.log"].sudo()
+        logs = log_model.search(domain, order="create_date desc, id desc", limit=limit)
+
+        return json_response({
+            "ok": True,
+            "query": query_text,
+            "parsed_query": parsed["interpretation"],
+            "domain_applied": domain,
+            "database": getattr(request.env.cr, "dbname", None),
             "retention_policy": audit_log_retention_policy(log_model),
             "count": len(logs),
             "total_matching": log_model.search_count(domain),
@@ -2210,6 +2261,110 @@ def business_event_insights(events, model_results):
             "detail": f"No recent tracked changes for: {', '.join(sorted(set(inactive)))}.",
         })
     return insights
+
+
+_ENDPOINT_KEYWORDS = {
+    "snapshot": "/agentic/v1/business_snapshot",
+    "business_snapshot": "/agentic/v1/business_snapshot",
+    "events": "/agentic/v1/business_events",
+    "business_events": "/agentic/v1/business_events",
+    "cockpit": "/agentic/v1/business_cockpit",
+    "business_cockpit": "/agentic/v1/business_cockpit",
+    "execute": "/agentic/v1/execute_plan",
+    "execute_plan": "/agentic/v1/execute_plan",
+    "action_plan": "/agentic/v1/action_plan",
+    "approval": "/agentic/v1/approval_requests",
+    "approvals": "/agentic/v1/approval_requests",
+    "audit": "/agentic/v1/audit_logs",
+    "audit_logs": "/agentic/v1/audit_logs",
+    "risk": "/agentic/v1/risk_classification",
+    "risk_classification": "/agentic/v1/risk_classification",
+    "capabilities": "/agentic/v1/capabilities",
+    "okf": "/agentic/v1/okf_bundle",
+    "schema": "/agentic/v1/schema",
+    "search": "/agentic/v1/search_read",
+    "create": "/agentic/v1/create",
+    "write": "/agentic/v1/write",
+    "permission": "/agentic/v1/permission_profiles",
+    "profiles": "/agentic/v1/permission_profiles",
+}
+
+
+def parse_natural_language_query(text):
+    """Parse a natural-language audit query into Odoo domain + human interpretation."""
+    import re
+
+    q = text.lower()
+    domain = []
+    notes = []
+
+    # Time extraction
+    since_days = None
+    m = re.search(r"last\s+(\d+)\s+day", q)
+    if m:
+        since_days = int(m.group(1))
+        notes.append(f"time: last {since_days} day(s)")
+    elif re.search(r"\blast\s+(\d+)\s+hour", q):
+        mh = re.search(r"\blast\s+(\d+)\s+hour", q)
+        since_days = max(int(mh.group(1)) / 24.0, 0.042)
+        notes.append(f"time: last {mh.group(1)} hour(s)")
+    elif re.search(r"\btoday\b|\bthis\s+hour\b", q):
+        since_days = 1
+        notes.append("time: today (last 24h)")
+    elif re.search(r"\byesterday\b", q):
+        since_days = 2
+        notes.append("time: yesterday window (last 48h)")
+    elif re.search(r"\bthis\s+week\b|\blast\s+week\b", q):
+        since_days = 7
+        notes.append("time: last 7 days")
+    elif re.search(r"\bthis\s+month\b|\blast\s+month\b", q):
+        since_days = 30
+        notes.append("time: last 30 days")
+
+    if since_days is not None:
+        since = odoo_fields.Datetime.now() - timedelta(days=since_days)
+        domain.append(("create_date", ">=", odoo_fields.Datetime.to_string(since)))
+
+    # Success/failure status
+    if re.search(r"\bfail(ed|ure|s)?\b|\berror(s)?\b|\bbroke(n)?\b|\bcrash(ed)?\b", q):
+        domain.append(("ok", "=", False))
+        notes.append("status: failed/errored calls only")
+    elif re.search(r"\bsucc(ess|essful|eeded)?\b|\bworked\b|\bok\b|\bpassed\b", q):
+        domain.append(("ok", "=", True))
+        notes.append("status: successful calls only")
+
+    # Authentication
+    if re.search(r"\bunauth(enticated|orized)?\b|\bblocked\b|\baccess\s+denied\b|\brejected\b", q):
+        domain.append(("authenticated", "=", False))
+        notes.append("auth: unauthenticated/rejected calls only")
+    elif re.search(r"\bauth(enticated)?\b", q) and not re.search(r"unauth", q):
+        domain.append(("authenticated", "=", True))
+        notes.append("auth: authenticated calls only")
+
+    # Endpoint / operation detection — first keyword match wins
+    matched_endpoint = None
+    for kw, ep in sorted(_ENDPOINT_KEYWORDS.items(), key=lambda x: -len(x[0])):
+        pattern = r"\b" + kw.replace("_", r"[\s_]?") + r"\b"
+        if re.search(pattern, q):
+            matched_endpoint = ep
+            notes.append(f"endpoint: {ep}")
+            break
+
+    if matched_endpoint:
+        domain.append(("endpoint", "=", matched_endpoint))
+
+    if not notes:
+        notes.append("no specific filters detected — returning all recent logs")
+
+    return {
+        "domain": domain,
+        "interpretation": {
+            "summary": "; ".join(notes),
+            "filters_applied": notes,
+            "since_days": since_days,
+            "endpoint_filter": matched_endpoint,
+        },
+    }
 
 
 def audit_log_domain(payload):
