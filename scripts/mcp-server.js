@@ -217,6 +217,32 @@ const TOOLS = [
       properties: {},
     },
   },
+  {
+    name: "odoo_audit_query",
+    description:
+      "Search the agentic audit log using natural language. Understands time windows ('today', 'yesterday', 'last 7 days', 'this week'), status filters ('failed', 'unauthorized'), and endpoint/operation keywords. Returns a parsed_query interpretation block and matching log entries. Use this to ask retrospective questions about agent action history.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: {
+          type: "string",
+          description:
+            "Natural language audit query (e.g. 'show me failed requests today', 'what did the agent write this week', 'unauthorized calls yesterday')",
+        },
+        limit: {
+          type: "integer",
+          description: "Max log entries to return (default 50, max 200)",
+          default: 50,
+        },
+        include_payloads: {
+          type: "boolean",
+          description: "Include request/response payload JSON in results",
+          default: false,
+        },
+      },
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -299,6 +325,9 @@ async function callTool(name, args) {
     case "odoo_okf_bundle":
       return callOdoo("/agentic/v1/okf_bundle", {});
 
+    case "odoo_audit_query":
+      return callOdoo("/agentic/v1/audit_query", args);
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -330,7 +359,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.14.0",
+        version: "19.0.1.19.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
