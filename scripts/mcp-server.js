@@ -243,6 +243,26 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_events_poll",
+    description:
+      "Poll for new Odoo business events since a specific ISO timestamp. Returns normalized activity from CRM, Sales, Inventory, Accounting, and Projects that occurred after the given cursor. Use the returned 'next_since' value as the cursor in the next call to receive only new events. Ideal for agent loops that need to track what changed between checks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        since: {
+          type: "string",
+          description:
+            "ISO 8601 datetime cursor (e.g. '2026-07-09 08:00:00'). Only events after this timestamp are returned. Defaults to 60 seconds ago.",
+        },
+        domains: {
+          type: "string",
+          description:
+            "Comma-separated domain filter: crm, sales, inventory, accounting, projects. Defaults to all domains.",
+        },
+      },
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -281,6 +301,72 @@ async function callOdooGet(path) {
   } catch {
     return { ok: false, error: "parse_error", raw: text };
   }
+}
+
+// Fetch the SSE stream endpoint (single-poll, no sleep) and parse events from it.
+// Returns { ok, events, next_since, connected_at, raw_event_count }.
+async function callOdooEventsStream(since, domains) {
+  const params = new URLSearchParams({ max_polls: "1" });
+  if (since) params.set("since", since);
+  if (domains) params.set("domains", domains);
+  const url = `${ODOO_BASE_URL}/agentic/v1/events/stream?${params}`;
+  let text;
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${API_KEY}`,
+        "X-Agentic-Profile": AGENTIC_PROFILE,
+        Accept: "text/event-stream",
+      },
+    });
+    text = await res.text();
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+
+  // Parse SSE text: each event block is separated by blank lines.
+  const events = [];
+  let nextSince = null;
+  let connectedAt = null;
+  let lastEventId = null;
+
+  const blocks = text.split(/\n\n/);
+  for (const block of blocks) {
+    const lines = block.split(/\n/);
+    let eventType = "message";
+    let dataStr = null;
+    let idStr = null;
+    for (const line of lines) {
+      if (line.startsWith("event: ")) eventType = line.slice(7).trim();
+      else if (line.startsWith("data: ")) dataStr = line.slice(6).trim();
+      else if (line.startsWith("id: ")) idStr = line.slice(4).trim();
+    }
+    if (!dataStr) continue;
+    try {
+      const payload = JSON.parse(dataStr);
+      if (idStr) lastEventId = idStr;
+      if (eventType === "connected") {
+        connectedAt = payload.since;
+      } else if (eventType === "business_event") {
+        events.push(payload);
+      } else if (eventType === "stream_end") {
+        nextSince = payload.since;
+      }
+    } catch {
+      // ignore unparseable SSE blocks
+    }
+  }
+
+  if (!nextSince && lastEventId) nextSince = lastEventId;
+
+  return {
+    ok: true,
+    since: connectedAt,
+    next_since: nextSince,
+    event_count: events.length,
+    events,
+  };
 }
 
 // ── Tool dispatch ─────────────────────────────────────────────────────────────
@@ -328,6 +414,9 @@ async function callTool(name, args) {
     case "odoo_audit_query":
       return callOdoo("/agentic/v1/audit_query", args);
 
+    case "odoo_events_poll":
+      return callOdooEventsStream(args.since, args.domains);
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -359,7 +448,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.19.0",
+        version: "19.0.1.20.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

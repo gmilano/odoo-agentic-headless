@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import timedelta
 from html import escape
 from urllib.parse import quote
@@ -110,6 +111,15 @@ ALLOWED_OPERATIONS = [
         "executes": False,
     },
     {
+        "name": "events_stream",
+        "endpoint": "/agentic/v1/events/stream",
+        "method": "GET",
+        "risk": "low",
+        "effect": "stream_real_time_business_events_as_sse",
+        "executes": False,
+        "notes": "Server-Sent Events endpoint. Polls Odoo for new activity and pushes changes to connected clients. Short-lived (max ~60s); clients should reconnect using the Last-Event-ID header carrying the last received timestamp.",
+    },
+    {
         "name": "permission_profiles",
         "endpoint": "/agentic/v1/permission_profiles",
         "method": "GET|POST",
@@ -194,6 +204,7 @@ READ_ONLY_OPERATIONS = {
     "business_events",
     "business_cockpit",
     "capabilities",
+    "events_stream",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -227,6 +238,7 @@ READ_PLAN_OPERATION_NAMES = {
     "okf_bundle",
     "audit_logs",
     "audit_query",
+    "events_stream",
     "approval_requests",
     "permission_profiles",
 }
@@ -993,6 +1005,102 @@ class AgenticHeadlessController(http.Controller):
             "total_matching": log_model.search_count(domain),
             "logs": [serialize_audit_log(log, include_payloads) for log in logs],
         })
+
+    @http.route(
+        "/agentic/v1/events/stream",
+        type="http",
+        auth="public",
+        methods=["GET"],
+        csrf=False,
+        cors="*",
+    )
+    def events_stream(self, since=None, domains=None, poll_interval=None, max_polls=None, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        # Parse and clamp parameters
+        try:
+            poll_secs = max(2.0, min(float(poll_interval or 5), 30.0))
+        except (TypeError, ValueError):
+            poll_secs = 5.0
+        try:
+            n_polls = max(1, min(int(max_polls or 3), 10))
+        except (TypeError, ValueError):
+            n_polls = 3
+
+        domain_filter = set(d.strip() for d in domains.split(",")) if domains else None
+
+        # Resolve starting cursor: Last-Event-ID header > ?since param > now - 60s
+        last_event_id = request.httprequest.headers.get("Last-Event-ID") or since
+        if last_event_id:
+            try:
+                last_seen = odoo_fields.Datetime.from_string(last_event_id)
+            except Exception:
+                last_seen = odoo_fields.Datetime.now() - timedelta(seconds=60)
+        else:
+            last_seen = odoo_fields.Datetime.now() - timedelta(seconds=60)
+
+        catalog = [
+            (model, domain, fields)
+            for model, domain, fields in BUSINESS_EVENT_MODEL_CATALOG
+            if domain_filter is None or domain in domain_filter
+        ]
+
+        def generate():
+            nonlocal last_seen
+            # Tell the client to reconnect in 5s if the stream drops
+            yield "retry: 5000\n\n"
+
+            connect_ts = odoo_fields.Datetime.to_string(odoo_fields.Datetime.now())
+            yield "event: connected\n"
+            yield f"data: {json.dumps({'ok': True, 'since': odoo_fields.Datetime.to_string(last_seen), 'poll_interval': poll_secs, 'max_polls': n_polls, 'as_of': connect_ts})}\n\n"
+
+            for poll_num in range(n_polls):
+                if poll_num > 0:
+                    time.sleep(poll_secs)
+
+                poll_since = last_seen
+                now = odoo_fields.Datetime.now()
+                events_found = []
+
+                try:
+                    for model, domain, fields in catalog:
+                        result = normalized_model_events(model, domain, fields, poll_since, 50)
+                        for evt in result.get("events", []):
+                            events_found.append(evt)
+                except Exception as exc:
+                    yield "event: error\n"
+                    yield f"data: {json.dumps({'error': str(exc), 'poll': poll_num + 1})}\n\n"
+                    continue
+
+                events_found.sort(key=lambda e: e.get("occurred_at") or "", reverse=False)
+                last_seen = now
+                ts_str = odoo_fields.Datetime.to_string(now)
+
+                if events_found:
+                    for evt in events_found:
+                        yield f"id: {ts_str}\n"
+                        yield "event: business_event\n"
+                        yield f"data: {json.dumps(evt, default=str)}\n\n"
+                else:
+                    yield f"id: {ts_str}\n"
+                    yield "event: heartbeat\n"
+                    yield f"data: {json.dumps({'poll': poll_num + 1, 'of': n_polls, 'ts': ts_str, 'events': 0})}\n\n"
+
+            final_ts = odoo_fields.Datetime.to_string(odoo_fields.Datetime.now())
+            yield "event: stream_end\n"
+            yield f"data: {json.dumps({'reconnect': True, 'since': final_ts, 'reason': 'max_polls_reached'})}\n\n"
+
+        return Response(
+            generate(),
+            content_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
 
     @http.route(
         "/agentic/v1/approval_requests",
