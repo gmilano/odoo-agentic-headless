@@ -128,6 +128,15 @@ ALLOWED_OPERATIONS = [
         "executes": False,
     },
     {
+        "name": "agent_context",
+        "endpoint": "/agentic/v1/agent_context",
+        "method": "GET|POST",
+        "risk": "low",
+        "effect": "return_session_priming_bundle_capabilities_snapshot_approvals_events",
+        "executes": False,
+        "notes": "Single-call session handshake for agent loops. Returns capabilities summary, record counts by domain, pending approvals, and the 10 most recent business events from the last 3 days. Replaces 3-4 sequential comprehension calls at session start.",
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -205,6 +214,7 @@ READ_ONLY_OPERATIONS = {
     "business_cockpit",
     "capabilities",
     "events_stream",
+    "agent_context",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -1455,6 +1465,132 @@ class AgenticHeadlessController(http.Controller):
             "ok": True,
             "result": jsonable(result),
         })
+
+    @http.route(
+        "/agentic/v1/agent_context",
+        type="http",
+        auth="public",
+        methods=["GET", "POST"],
+        csrf=False,
+        cors="*",
+    )
+    def agent_context(self, **_kwargs):
+        """Session-priming bundle: capabilities summary + business snapshot (counts only) +
+        pending approvals + recent events headline (last 3 days, up to 10 events).
+
+        Replaces 3–4 sequential calls with a single low-latency handshake so an
+        agent can reason about the current ERP state before choosing its first action.
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        # ── Capabilities summary ────────────────────────────────────────────────
+        modules = installed_modules()
+        profile_name, _, _ = resolve_active_profile()
+        caps_summary = {
+            "api_version": _addon_version(),
+            "installed_module_count": len(modules),
+            "operation_count": len(ALLOWED_OPERATIONS),
+            "active_profile": profile_name,
+        }
+
+        # ── Business snapshot (counts only, no sample records) ─────────────────
+        surface = [model_snapshot(model, domain, [], 0) for model, domain, _fields in ERP_MODEL_CATALOG]
+        available = [item for item in surface if item["available"]]
+        trend = business_snapshot_trend(surface)
+        snapshot_summary = {
+            "company": company_snapshot(),
+            "available_domain_count": len(available),
+            "total_domain_count": len(surface),
+            "record_counts": {
+                item["domain"]: item["count"]
+                for item in available
+            },
+            "trend_changes": len(trend.get("changes") or []),
+            "net_count_delta": sum(c.get("delta", 0) for c in (trend.get("changes") or [])),
+        }
+
+        # ── Pending approvals ──────────────────────────────────────────────────
+        approvals_summary = _agent_context_approvals()
+
+        # ── Recent events headline (last 3 days, up to 10 events) ─────────────
+        since = odoo_fields.Datetime.now() - timedelta(days=3)
+        model_results = [
+            normalized_model_events(model, domain, requested_fields, since, 10)
+            for model, domain, requested_fields in BUSINESS_EVENT_MODEL_CATALOG
+        ]
+        all_events = sorted(
+            [e for r in model_results for e in r["events"]],
+            key=lambda e: e["occurred_at"] or "",
+            reverse=True,
+        )[:10]
+        events_summary = {
+            "window_days": 3,
+            "count": len(all_events),
+            "events": [
+                {
+                    "domain": e.get("domain"),
+                    "event_type": e.get("event_type"),
+                    "actor": e.get("actor"),
+                    "occurred_at": e.get("occurred_at"),
+                    "summary": e.get("summary"),
+                }
+                for e in all_events
+            ],
+        }
+
+        return json_response({
+            "ok": True,
+            "database": getattr(request.env.cr, "dbname", None),
+            "as_of": odoo_fields.Datetime.to_string(odoo_fields.Datetime.now()),
+            "agent_hint": (
+                "Use this context to orient your session. "
+                "Inspect 'snapshot' for model coverage and record counts, "
+                "'approvals' for actions awaiting human review, "
+                "and 'events' for the most recent business activity. "
+                "Call /agentic/v1/business_cockpit for financial metrics or "
+                "/agentic/v1/action_plan to plan a workflow."
+            ),
+            "capabilities": caps_summary,
+            "snapshot": snapshot_summary,
+            "approvals": approvals_summary,
+            "events": events_summary,
+        })
+
+
+def _agent_context_approvals():
+    """Return a compact pending-approvals block for agent_context."""
+    if not model_exists("agentic.approval.request") or not table_exists("agentic_approval_request"):
+        return {"available": False}
+    model = request.env["agentic.approval.request"].sudo()
+    pending = model.search_read(
+        [("status", "=", "pending")],
+        fields=["approval_reference", "risk", "goal", "create_date"],
+        order="create_date desc",
+        limit=5,
+    )
+    high_risk_count = model.search_count([("status", "=", "pending"), ("risk", "=", "high")])
+    return {
+        "available": True,
+        "pending_count": model.search_count([("status", "=", "pending")]),
+        "pending_high_risk_count": high_risk_count,
+        "pending": pending,
+    }
+
+
+def _addon_version():
+    """Read the installed addon version from the manifest."""
+    try:
+        manifest_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)), "__manifest__.py"
+        )
+        with open(manifest_path) as f:
+            manifest = {}
+            exec(compile(f.read(), manifest_path, "exec"), manifest)  # noqa: S102
+        return manifest.get("version", "unknown")
+    except Exception:
+        return "unknown"
 
 
 def parse_api_key_map():

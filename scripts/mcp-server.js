@@ -263,6 +263,15 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_agent_context",
+    description:
+      "Session-priming bundle: capabilities summary, ERP domain record counts, pending agent approvals, and the 10 most recent business events (last 3 days). Call this once at the start of a session to orient yourself before choosing an action. Replaces 3–4 sequential comprehension calls with a single low-latency handshake.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -417,6 +426,9 @@ async function callTool(name, args) {
     case "odoo_events_poll":
       return callOdooEventsStream(args.since, args.domains);
 
+    case "odoo_agent_context":
+      return callOdooGet("/agentic/v1/agent_context");
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -448,7 +460,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.20.0",
+        version: "19.0.1.21.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
