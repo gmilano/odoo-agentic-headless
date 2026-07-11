@@ -1476,7 +1476,13 @@ class AgenticHeadlessController(http.Controller):
     )
     def agent_context(self, **_kwargs):
         """Session-priming bundle: capabilities summary + business snapshot (counts only) +
-        pending approvals + recent events headline (last 3 days, up to 10 events).
+        pending approvals + recent events headline.
+
+        Accepts an optional ``since`` ISO-8601 timestamp (POST body or GET query param).
+        When provided, only events after that cursor are returned so agents can do
+        incremental refreshes without re-fetching the full 3-day window.
+        The response always includes ``next_since`` (equals ``as_of``) so the caller
+        can chain successive calls: since=response["next_since"].
 
         Replaces 3–4 sequential calls with a single low-latency handshake so an
         agent can reason about the current ERP state before choosing its first action.
@@ -1484,6 +1490,24 @@ class AgenticHeadlessController(http.Controller):
         auth_error = require_api_key()
         if auth_error:
             return auth_error
+
+        payload = read_json()
+
+        # ── Resolve 'since' cursor (POST body > GET query param > default 3 days) ──
+        since_raw = payload.get("since") or _kwargs.get("since")
+        since_explicit = False
+        if since_raw and isinstance(since_raw, str):
+            try:
+                since_dt = odoo_fields.Datetime.from_string(since_raw.replace("T", " ").split("+")[0][:19])
+                since_explicit = True
+            except Exception:
+                since_dt = None
+        else:
+            since_dt = None
+        if since_dt is None:
+            since_dt = odoo_fields.Datetime.now() - timedelta(days=3)
+        now_dt = odoo_fields.Datetime.now()
+        next_since = odoo_fields.Datetime.to_string(now_dt)
 
         # ── Capabilities summary ────────────────────────────────────────────────
         modules = installed_modules()
@@ -1514,10 +1538,9 @@ class AgenticHeadlessController(http.Controller):
         # ── Pending approvals ──────────────────────────────────────────────────
         approvals_summary = _agent_context_approvals()
 
-        # ── Recent events headline (last 3 days, up to 10 events) ─────────────
-        since = odoo_fields.Datetime.now() - timedelta(days=3)
+        # ── Events headline (since cursor or last 3 days, up to 10 events) ─────
         model_results = [
-            normalized_model_events(model, domain, requested_fields, since, 10)
+            normalized_model_events(model, domain, requested_fields, since_dt, 10)
             for model, domain, requested_fields in BUSINESS_EVENT_MODEL_CATALOG
         ]
         all_events = sorted(
@@ -1526,7 +1549,8 @@ class AgenticHeadlessController(http.Controller):
             reverse=True,
         )[:10]
         events_summary = {
-            "window_days": 3,
+            "since": odoo_fields.Datetime.to_string(since_dt),
+            "since_explicit": since_explicit,
             "count": len(all_events),
             "events": [
                 {
@@ -1543,9 +1567,11 @@ class AgenticHeadlessController(http.Controller):
         return json_response({
             "ok": True,
             "database": getattr(request.env.cr, "dbname", None),
-            "as_of": odoo_fields.Datetime.to_string(odoo_fields.Datetime.now()),
+            "as_of": next_since,
+            "next_since": next_since,
             "agent_hint": (
                 "Use this context to orient your session. "
+                "Pass 'since': <next_since> on subsequent calls to receive only new events. "
                 "Inspect 'snapshot' for model coverage and record counts, "
                 "'approvals' for actions awaiting human review, "
                 "and 'events' for the most recent business activity. "

@@ -266,10 +266,18 @@ const TOOLS = [
   {
     name: "odoo_agent_context",
     description:
-      "Session-priming bundle: capabilities summary, ERP domain record counts, pending agent approvals, and the 10 most recent business events (last 3 days). Call this once at the start of a session to orient yourself before choosing an action. Replaces 3–4 sequential comprehension calls with a single low-latency handshake.",
+      "Session-priming bundle: capabilities summary, ERP domain record counts, pending agent approvals, and recent business events. " +
+      "Call without 'since' at session start to get the last 3 days of events. " +
+      "Pass 'since': <previous response's next_since> on subsequent calls to receive only new events since the last check — ideal for agent loops that refresh context periodically without re-fetching the full window.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        since: {
+          type: "string",
+          description:
+            "ISO-8601 timestamp cursor. When provided, only events after this timestamp are returned. Use the 'next_since' value from the previous response to chain incremental refreshes.",
+        },
+      },
     },
   },
 ];
@@ -427,7 +435,7 @@ async function callTool(name, args) {
       return callOdooEventsStream(args.since, args.domains);
 
     case "odoo_agent_context":
-      return callOdooGet("/agentic/v1/agent_context");
+      return callOdoo("/agentic/v1/agent_context", args.since ? { since: args.since } : {});
 
     default:
       return { error: `Unknown tool: ${name}` };
@@ -460,7 +468,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.21.0",
+        version: "19.0.1.22.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
