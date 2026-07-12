@@ -280,6 +280,24 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_agent_digest",
+    description:
+      "Morning-briefing digest: ranked alerts (critical/warning/info), recommended next actions, and a narrative headline + briefing text ready to relay to a human executive. " +
+      "Synthesises cockpit metrics, recent business events, and pending approvals in a single call. " +
+      "Use 'period' to scope recent events: 'today' (default), 'week', or 'month'.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        period: {
+          type: "string",
+          enum: ["today", "week", "month"],
+          description:
+            "Time window for recent business events. 'today' = last 24h, 'week' = last 7 days, 'month' = last 30 days. Default: 'today'.",
+        },
+      },
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -437,6 +455,9 @@ async function callTool(name, args) {
     case "odoo_agent_context":
       return callOdoo("/agentic/v1/agent_context", args.since ? { since: args.since } : {});
 
+    case "odoo_agent_digest":
+      return callOdoo("/agentic/v1/agent_digest", args.period ? { period: args.period } : {});
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -468,7 +489,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.22.0",
+        version: "19.0.1.23.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

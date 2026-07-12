@@ -137,6 +137,15 @@ ALLOWED_OPERATIONS = [
         "notes": "Single-call session handshake for agent loops. Returns capabilities summary, record counts by domain, pending approvals, and the 10 most recent business events from the last 3 days. Replaces 3-4 sequential comprehension calls at session start.",
     },
     {
+        "name": "agent_digest",
+        "endpoint": "/agentic/v1/agent_digest",
+        "method": "GET|POST",
+        "risk": "low",
+        "effect": "return_narrative_business_digest_with_ranked_alerts_and_recommended_actions",
+        "executes": False,
+        "notes": "Morning-briefing digest: synthesizes cockpit metrics, ranked alerts (critical/warning/info), and recommended next actions into a narrative-ready payload. Returns a headline and briefing text the agent can relay directly to a human. Accepts 'period' param: today|week|month.",
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -215,6 +224,7 @@ READ_ONLY_OPERATIONS = {
     "capabilities",
     "events_stream",
     "agent_context",
+    "agent_digest",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -251,6 +261,8 @@ READ_PLAN_OPERATION_NAMES = {
     "events_stream",
     "approval_requests",
     "permission_profiles",
+    "agent_context",
+    "agent_digest",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -1583,6 +1595,293 @@ class AgenticHeadlessController(http.Controller):
             "approvals": approvals_summary,
             "events": events_summary,
         })
+
+
+    @http.route(
+        "/agentic/v1/agent_digest",
+        type="http",
+        auth="public",
+        methods=["GET", "POST"],
+        csrf=False,
+        cors="*",
+    )
+    def agent_digest(self, **_kwargs):
+        """Morning-briefing digest: ranked alerts + recommended actions + narrative headline.
+
+        Synthesises cockpit metrics, business events, and pending approvals into a
+        structured payload ready for an AI assistant to relay to a human executive.
+
+        Optional POST body params:
+        - ``period``: "today" | "week" | "month" (default "today") — scopes
+          the recent-events window used to detect new activity.
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        payload = read_json()
+        period = (payload.get("period") or _kwargs.get("period") or "today").lower()
+        period_days = {"today": 1, "week": 7, "month": 30}.get(period, 1)
+
+        now_dt = odoo_fields.Datetime.now()
+        since_dt = now_dt - timedelta(days=period_days)
+        as_of = odoo_fields.Datetime.to_string(now_dt)
+
+        # ── Cockpit metrics (reuse existing helpers) ────────────────────────────
+        currency = company_currency_name()
+        cockpit_limit = 50
+        revenue = cockpit_revenue(cockpit_limit, currency)
+        pipeline = cockpit_pipeline(cockpit_limit, currency)
+        cash = cockpit_cash(cockpit_limit, currency)
+        inventory = cockpit_inventory_risk(cockpit_limit)
+        delivery = cockpit_delivery_risk(cockpit_limit)
+        approvals = cockpit_approvals(cockpit_limit)
+
+        metrics = {
+            "currency": currency,
+            "confirmed_revenue_count": revenue.get("confirmed_count") if revenue.get("available") else None,
+            "confirmed_revenue_total": revenue.get("confirmed_total") if revenue.get("available") else None,
+            "pipeline_open_count": pipeline.get("open_count") if pipeline.get("available") else None,
+            "pipeline_weighted_total": pipeline.get("weighted_total") if pipeline.get("available") else None,
+            "open_receivables_count": cash.get("open_receivables_count") if cash.get("available") else None,
+            "open_payables_count": cash.get("open_payables_count") if cash.get("available") else None,
+            "negative_stock_count": inventory.get("negative_stock_count") if inventory.get("available") else None,
+            "overdue_delivery_count": delivery.get("overdue_outgoing_count") if delivery.get("available") else None,
+            "pending_approval_count": approvals.get("pending_count") if approvals.get("available") else None,
+            "pending_high_risk_approval_count": approvals.get("pending_high_risk_count") if approvals.get("available") else None,
+        }
+
+        # ── Business events in the period window ────────────────────────────────
+        model_results = [
+            normalized_model_events(model, domain, requested_fields, since_dt, 5)
+            for model, domain, requested_fields in BUSINESS_EVENT_MODEL_CATALOG
+        ]
+        recent_events = sorted(
+            [e for r in model_results for e in r["events"]],
+            key=lambda e: e["occurred_at"] or "",
+            reverse=True,
+        )[:10]
+        active_domains = [r["domain"] for r in model_results if r.get("available") and r.get("count")]
+
+        # ── Build ranked alerts ──────────────────────────────────────────────────
+        alerts = _digest_alerts(metrics, approvals, delivery, inventory, cash, pipeline, revenue)
+
+        # ── Build recommended next actions ───────────────────────────────────────
+        recommendations = _digest_recommendations(alerts, metrics)
+
+        # ── Compose narrative headline ───────────────────────────────────────────
+        critical_count = sum(1 for a in alerts if a["severity"] == "critical")
+        warning_count = sum(1 for a in alerts if a["severity"] == "warning")
+        headline_parts = []
+        if critical_count:
+            headline_parts.append(f"{critical_count} critical alert{'s' if critical_count > 1 else ''}")
+        if warning_count:
+            headline_parts.append(f"{warning_count} warning{'s' if warning_count > 1 else ''}")
+        if not headline_parts:
+            headline_parts.append("no urgent alerts")
+        rev_total = metrics.get("confirmed_revenue_total")
+        if rev_total is not None:
+            headline_parts.append(f"confirmed revenue {rev_total:,.0f} {currency}")
+        pip_total = metrics.get("pipeline_weighted_total")
+        if pip_total is not None:
+            headline_parts.append(f"pipeline {pip_total:,.0f} {currency} weighted")
+        headline = "Business digest — " + "; ".join(headline_parts) + "."
+
+        briefing_lines = [
+            f"As of {as_of} (period: {period}):",
+            *(f"  [{a['severity'].upper()}] {a['title']}: {a['detail']}" for a in alerts),
+        ]
+        if not alerts:
+            briefing_lines.append("  No alerts detected. Business operations appear nominal.")
+        if recommendations:
+            briefing_lines.append("Recommended actions:")
+            briefing_lines.extend(f"  {i+1}. {r['action']}" for i, r in enumerate(recommendations))
+        briefing = "\n".join(briefing_lines)
+
+        return json_response({
+            "ok": True,
+            "database": getattr(request.env.cr, "dbname", None),
+            "as_of": as_of,
+            "period": period,
+            "period_days": period_days,
+            "headline": headline,
+            "briefing": briefing,
+            "alert_count": len(alerts),
+            "critical_count": critical_count,
+            "warning_count": warning_count,
+            "alerts": alerts,
+            "recommendations": recommendations,
+            "metrics": metrics,
+            "recent_events": {
+                "period_days": period_days,
+                "active_domains": active_domains,
+                "count": len(recent_events),
+                "events": [
+                    {
+                        "domain": e.get("domain"),
+                        "event_type": e.get("event_type"),
+                        "actor": e.get("actor"),
+                        "occurred_at": e.get("occurred_at"),
+                        "summary": e.get("summary"),
+                    }
+                    for e in recent_events
+                ],
+            },
+            "agent_hint": (
+                "Relay 'headline' as a one-line briefing to the human. "
+                "Use 'briefing' for a structured text summary. "
+                "Inspect 'alerts' for ranked issues and 'recommendations' for suggested next steps. "
+                "Call /agentic/v1/business_cockpit for full financial detail or "
+                "/agentic/v1/action_plan to plan a corrective workflow."
+            ),
+        })
+
+
+def _digest_alerts(metrics, approvals, delivery, inventory, cash, pipeline, revenue):
+    """Build a list of ranked alerts from cockpit data, ordered critical → warning → info."""
+    alerts = []
+
+    # Critical: high-risk pending approvals
+    hr = metrics.get("pending_high_risk_approval_count") or 0
+    if hr > 0:
+        alerts.append({
+            "severity": "critical",
+            "domain": "approvals",
+            "title": f"{hr} high-risk agent action{'s' if hr > 1 else ''} awaiting human approval",
+            "detail": f"{hr} pending approval request{'s' if hr > 1 else ''} with risk=high. An operator must review before execution can proceed.",
+            "action_endpoint": "/agentic/v1/approval_requests",
+        })
+
+    # Critical: overdue deliveries
+    overdue = metrics.get("overdue_delivery_count") or 0
+    if overdue > 0:
+        alerts.append({
+            "severity": "critical",
+            "domain": "delivery",
+            "title": f"{overdue} overdue outgoing {'deliveries' if overdue > 1 else 'delivery'}",
+            "detail": f"{overdue} outgoing stock picking{'s' if overdue > 1 else ''} scheduled in the past and not yet done. Customer commitments may be at risk.",
+            "action_endpoint": "/agentic/v1/search_read",
+        })
+
+    # Critical: negative stock
+    neg_stock = metrics.get("negative_stock_count") or 0
+    if neg_stock > 0:
+        alerts.append({
+            "severity": "critical",
+            "domain": "inventory",
+            "title": f"{neg_stock} product location{'s' if neg_stock > 1 else ''} with negative stock",
+            "detail": f"{neg_stock} stock quant{'s' if neg_stock > 1 else ''} below zero. May indicate missing receipts or data entry errors.",
+            "action_endpoint": "/agentic/v1/search_read",
+        })
+
+    # Warning: non-high-risk pending approvals
+    total_pending = metrics.get("pending_approval_count") or 0
+    non_hr_pending = max(0, total_pending - hr)
+    if non_hr_pending > 0:
+        alerts.append({
+            "severity": "warning",
+            "domain": "approvals",
+            "title": f"{non_hr_pending} agent action{'s' if non_hr_pending > 1 else ''} pending approval (medium/low risk)",
+            "detail": f"{non_hr_pending} pending approval request{'s' if non_hr_pending > 1 else ''} at non-high risk. Review when convenient.",
+            "action_endpoint": "/agentic/v1/approval_requests",
+        })
+
+    # Warning: open receivables
+    recv = metrics.get("open_receivables_count") or 0
+    if recv > 0:
+        alerts.append({
+            "severity": "warning",
+            "domain": "cash",
+            "title": f"{recv} open customer invoice{'s' if recv > 1 else ''} (receivables)",
+            "detail": f"{recv} unpaid customer invoice{'s' if recv > 1 else ''} outstanding. Monitor for overdue payments.",
+            "action_endpoint": "/agentic/v1/search_read",
+        })
+
+    # Warning: open payables
+    pay = metrics.get("open_payables_count") or 0
+    if pay > 0:
+        alerts.append({
+            "severity": "warning",
+            "domain": "cash",
+            "title": f"{pay} open vendor invoice{'s' if pay > 1 else ''} (payables)",
+            "detail": f"{pay} unpaid vendor bill{'s' if pay > 1 else ''} outstanding. Ensure payment terms are met.",
+            "action_endpoint": "/agentic/v1/search_read",
+        })
+
+    # Info: pipeline opportunities
+    pipe_count = metrics.get("pipeline_open_count") or 0
+    if pipe_count > 0:
+        alerts.append({
+            "severity": "info",
+            "domain": "pipeline",
+            "title": f"{pipe_count} open CRM opportunit{'ies' if pipe_count > 1 else 'y'} in pipeline",
+            "detail": f"{pipe_count} open opportunit{'ies' if pipe_count > 1 else 'y'} available for agent-assisted follow-up or prioritization.",
+            "action_endpoint": "/agentic/v1/business_cockpit",
+        })
+
+    # Info: no revenue yet
+    rev_count = metrics.get("confirmed_revenue_count") or 0
+    if rev_count == 0 and revenue.get("available"):
+        alerts.append({
+            "severity": "info",
+            "domain": "revenue",
+            "title": "No confirmed sale orders found",
+            "detail": "CRM pipeline or quotations may exist but no confirmed sale orders yet contribute to revenue.",
+            "action_endpoint": "/agentic/v1/business_cockpit",
+        })
+
+    return alerts
+
+
+def _digest_recommendations(alerts, metrics):
+    """Derive ranked recommended next actions from the alerts list."""
+    recs = []
+    seen_domains = set()
+
+    for alert in alerts:
+        domain = alert["domain"]
+        if domain in seen_domains:
+            continue
+        seen_domains.add(domain)
+
+        if domain == "approvals" and alert["severity"] == "critical":
+            recs.append({
+                "priority": 1,
+                "domain": "approvals",
+                "action": "Review and approve or reject pending high-risk agent actions via /agentic/v1/approval_requests or the Odoo Approvals menu.",
+                "endpoint": "/agentic/v1/approval_requests",
+            })
+        elif domain == "delivery":
+            recs.append({
+                "priority": 2,
+                "domain": "delivery",
+                "action": "Investigate overdue outgoing deliveries. Query stock.picking with state in ('confirmed','assigned') and scheduled_date < now to identify backlogged shipments.",
+                "endpoint": "/agentic/v1/search_read",
+            })
+        elif domain == "inventory":
+            recs.append({
+                "priority": 3,
+                "domain": "inventory",
+                "action": "Audit negative stock quants via search_read on stock.quant with qty < 0. Check for missing receipts or data entry issues.",
+                "endpoint": "/agentic/v1/search_read",
+            })
+        elif domain == "cash" and alert["severity"] == "warning":
+            recs.append({
+                "priority": 4,
+                "domain": "cash",
+                "action": "Review open receivables and payables via business_cockpit. Follow up with customers on overdue invoices or plan vendor payments.",
+                "endpoint": "/agentic/v1/business_cockpit",
+            })
+        elif domain == "pipeline":
+            recs.append({
+                "priority": 5,
+                "domain": "pipeline",
+                "action": "Use action_plan to draft an opportunity follow-up workflow. Prioritize by weighted revenue via business_cockpit pipeline metrics.",
+                "endpoint": "/agentic/v1/action_plan",
+            })
+
+    recs.sort(key=lambda r: r["priority"])
+    return recs
 
 
 def _agent_context_approvals():
