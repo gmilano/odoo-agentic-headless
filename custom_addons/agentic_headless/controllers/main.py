@@ -146,6 +146,15 @@ ALLOWED_OPERATIONS = [
         "notes": "Morning-briefing digest: synthesizes cockpit metrics, ranked alerts (critical/warning/info), and recommended next actions into a narrative-ready payload. Returns a headline and briefing text the agent can relay directly to a human. Accepts 'period' param: today|week|month.",
     },
     {
+        "name": "nl_search",
+        "endpoint": "/agentic/v1/nl_search",
+        "method": "POST",
+        "risk": "low",
+        "effect": "find_odoo_records_using_natural_language_without_knowing_model_names",
+        "executes": False,
+        "notes": "Natural-language record search. Send 'query' like 'overdue invoices for TechCorp' or 'pending purchase orders this week' — the endpoint resolves the Odoo model, builds a domain, and returns matching records. No LLM required; rule-based entity/status/time/amount extraction. 8 entity types: invoices, sale orders, purchase orders, CRM opportunities, deliveries, customers, vendors, products, employees.",
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -225,6 +234,7 @@ READ_ONLY_OPERATIONS = {
     "events_stream",
     "agent_context",
     "agent_digest",
+    "nl_search",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -263,6 +273,7 @@ READ_PLAN_OPERATION_NAMES = {
     "permission_profiles",
     "agent_context",
     "agent_digest",
+    "nl_search",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -1736,6 +1747,98 @@ class AgenticHeadlessController(http.Controller):
             ),
         })
 
+    @http.route(
+        "/agentic/v1/nl_search",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def nl_search(self, **_kwargs):
+        """Natural-language record search: find Odoo records without knowing model names.
+
+        POST body:
+        - ``query`` (required): free text describing what to find.
+          Examples: "overdue invoices for TechCorp", "pending purchase orders this week",
+          "confirmed sale orders above 10000", "CRM opportunities for Globant".
+        - ``limit`` (optional): max records (default 20, max 100).
+        - ``fields`` (optional): additional fields to include beyond entity defaults.
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("search_read")
+        if profile_error:
+            return profile_error
+
+        payload = read_json()
+        query_text = required_string(payload, "query")
+        if not query_text:
+            return json_error("query_required", "Provide a 'query' string describing the records to find.", 400)
+
+        limit = min(bounded_limit(payload.get("limit", 20)), 100)
+        extra_fields = payload.get("fields") or []
+        if not isinstance(extra_fields, list):
+            extra_fields = []
+
+        parsed = parse_nl_search_query(query_text)
+        entity = parsed["entity"]
+        model_name = entity["model"]
+
+        if not model_exists(model_name):
+            return json_response({
+                "ok": True,
+                "query": query_text,
+                "parsed_query": parsed["interpretation"],
+                "entity": entity["label"],
+                "model": model_name,
+                "domain": parsed["domain"],
+                "count": 0,
+                "total_matching": 0,
+                "results": [],
+                "note": f"The model '{model_name}' is not installed in this Odoo instance.",
+            })
+
+        model = request.env[model_name].sudo()
+        all_fields = model.fields_get(attributes=["type"])
+        fields_to_fetch = [
+            f for f in (list(entity["key_fields"]) + [f for f in extra_fields if f not in entity["key_fields"]])
+            if f in all_fields
+        ]
+        if "id" not in fields_to_fetch:
+            fields_to_fetch.insert(0, "id")
+
+        try:
+            records = model.search_read(
+                parsed["domain"],
+                fields=fields_to_fetch,
+                limit=limit,
+                order=default_order(model),
+            )
+            total = model.search_count(parsed["domain"])
+        except Exception as exc:
+            return json_error("search_failed", str(exc), 500)
+
+        return json_response({
+            "ok": True,
+            "query": query_text,
+            "parsed_query": parsed["interpretation"],
+            "entity": entity["label"],
+            "model": model_name,
+            "domain": parsed["domain"],
+            "fields": fields_to_fetch,
+            "count": len(records),
+            "total_matching": total,
+            "results": [jsonable(r) for r in records],
+            "agent_hint": (
+                f"These are {entity['label']} records matching your natural-language query. "
+                "Use /agentic/v1/action_plan to plan follow-up operations, or "
+                "/agentic/v1/execute_plan (with an approved AHR reference) to apply changes."
+            ),
+        })
+
 
 def _digest_alerts(metrics, approvals, delivery, inventory, cash, pipeline, revenue):
     """Build a list of ranked alerts from cockpit data, ordered critical → warning → info."""
@@ -2932,6 +3035,349 @@ def parse_natural_language_query(text):
             "filters_applied": notes,
             "since_days": since_days,
             "endpoint_filter": matched_endpoint,
+        },
+    }
+
+
+# ── Natural-language record search (AH-0119) ──────────────────────────────────
+# Entity catalog: each entry describes one ERP domain agents can query with
+# plain English.  Status maps are evaluated at request time so date-sensitive
+# statuses like "overdue" can use the current date safely.
+
+NL_SEARCH_ENTITIES = [
+    {
+        "label": "invoices / bills",
+        "model": "account.move",
+        "keywords": [
+            "invoice", "invoices", "bill", "bills", "receivable", "receivables",
+            "payable", "payables", "account move", "account.move", "payment",
+        ],
+        "base_domain": [("move_type", "in", ["out_invoice", "in_invoice", "out_refund", "in_refund"])],
+        "key_fields": ["id", "name", "partner_id", "move_type", "state", "payment_state",
+                       "amount_total", "invoice_date", "invoice_date_due"],
+        "time_field": "invoice_date",
+        "partner_field": "partner_id.name",
+        "amount_field": "amount_total",
+        "overdue_domain": True,
+        "status_map": {
+            "draft": [("state", "=", "draft")],
+            "posted": [("state", "=", "posted")],
+            "confirmed": [("state", "=", "posted")],
+            "paid": [("payment_state", "=", "paid")],
+            "unpaid": [("payment_state", "not in", ["paid", "in_payment"]), ("state", "=", "posted")],
+            "outstanding": [("payment_state", "not in", ["paid", "in_payment"]), ("state", "=", "posted")],
+            "open": [("payment_state", "not in", ["paid", "in_payment"]), ("state", "=", "posted")],
+            "cancelled": [("state", "=", "cancel")],
+        },
+    },
+    {
+        "label": "sale orders",
+        "model": "sale.order",
+        "keywords": [
+            "sale order", "sale orders", "sales order", "sales orders",
+            "quotation", "quotations", "sale.order", "customer order", "customer orders",
+        ],
+        "base_domain": [],
+        "key_fields": ["id", "name", "partner_id", "state", "amount_total", "date_order"],
+        "time_field": "date_order",
+        "partner_field": "partner_id.name",
+        "amount_field": "amount_total",
+        "status_map": {
+            "draft": [("state", "=", "draft")],
+            "quotation": [("state", "=", "draft")],
+            "sent": [("state", "=", "sent")],
+            "confirmed": [("state", "=", "sale")],
+            "sale": [("state", "=", "sale")],
+            "done": [("state", "=", "done")],
+            "locked": [("state", "=", "done")],
+            "cancelled": [("state", "=", "cancel")],
+            "open": [("state", "in", ["draft", "sent", "sale"])],
+            "pending": [("state", "in", ["draft", "sent"])],
+        },
+    },
+    {
+        "label": "purchase orders",
+        "model": "purchase.order",
+        "keywords": [
+            "purchase order", "purchase orders", "po", "rfq",
+            "request for quotation", "purchase.order",
+            "supplier order", "vendor order", "buying",
+        ],
+        "base_domain": [],
+        "key_fields": ["id", "name", "partner_id", "state", "amount_total", "date_order"],
+        "time_field": "date_order",
+        "partner_field": "partner_id.name",
+        "amount_field": "amount_total",
+        "status_map": {
+            "draft": [("state", "=", "draft")],
+            "rfq": [("state", "=", "draft")],
+            "sent": [("state", "=", "sent")],
+            "confirmed": [("state", "=", "purchase")],
+            "purchase": [("state", "=", "purchase")],
+            "done": [("state", "=", "done")],
+            "locked": [("state", "=", "done")],
+            "cancelled": [("state", "=", "cancel")],
+            "open": [("state", "in", ["draft", "sent", "purchase"])],
+            "pending": [("state", "in", ["draft", "sent"])],
+        },
+    },
+    {
+        "label": "CRM opportunities",
+        "model": "crm.lead",
+        "keywords": [
+            "opportunity", "opportunities", "crm", "lead", "leads",
+            "pipeline", "deal", "deals", "crm.lead",
+        ],
+        "base_domain": [("type", "=", "opportunity")],
+        "key_fields": ["id", "name", "partner_id", "stage_id", "probability",
+                       "expected_revenue", "user_id", "date_deadline"],
+        "time_field": "create_date",
+        "partner_field": "partner_name",
+        "amount_field": "expected_revenue",
+        "status_map": {
+            "open": [("active", "=", True), ("probability", "<", 100)],
+            "active": [("active", "=", True)],
+            "won": [("active", "=", True), ("probability", "=", 100)],
+            "lost": [("active", "=", False)],
+        },
+    },
+    {
+        "label": "deliveries / shipments",
+        "model": "stock.picking",
+        "keywords": [
+            "delivery", "deliveries", "shipment", "shipments", "picking", "pickings",
+            "stock.picking", "transfer", "transfers", "outgoing", "incoming",
+        ],
+        "base_domain": [],
+        "key_fields": ["id", "name", "partner_id", "state", "scheduled_date",
+                       "date_done", "picking_type_id"],
+        "time_field": "scheduled_date",
+        "partner_field": "partner_id.name",
+        "amount_field": None,
+        "status_map": {
+            "draft": [("state", "=", "draft")],
+            "waiting": [("state", "=", "waiting")],
+            "confirmed": [("state", "in", ["waiting", "confirmed"])],
+            "assigned": [("state", "=", "assigned")],
+            "ready": [("state", "=", "assigned")],
+            "done": [("state", "=", "done")],
+            "completed": [("state", "=", "done")],
+            "cancelled": [("state", "=", "cancel")],
+            "pending": [("state", "in", ["waiting", "confirmed", "assigned"])],
+            "open": [("state", "in", ["waiting", "confirmed", "assigned"])],
+        },
+    },
+    {
+        "label": "customers / partners",
+        "model": "res.partner",
+        "keywords": [
+            "customer", "customers", "client", "clients", "partner", "partners",
+            "contact", "contacts", "res.partner",
+        ],
+        "base_domain": [("customer_rank", ">", 0)],
+        "key_fields": ["id", "name", "email", "phone", "city", "country_id", "customer_rank"],
+        "time_field": "create_date",
+        "partner_field": "name",
+        "amount_field": None,
+        "status_map": {
+            "active": [("active", "=", True)],
+            "archived": [("active", "=", False)],
+        },
+    },
+    {
+        "label": "vendors / suppliers",
+        "model": "res.partner",
+        "keywords": ["vendor", "vendors", "supplier", "suppliers"],
+        "base_domain": [("supplier_rank", ">", 0)],
+        "key_fields": ["id", "name", "email", "phone", "city", "country_id", "supplier_rank"],
+        "time_field": "create_date",
+        "partner_field": "name",
+        "amount_field": None,
+        "status_map": {
+            "active": [("active", "=", True)],
+            "archived": [("active", "=", False)],
+        },
+    },
+    {
+        "label": "products",
+        "model": "product.product",
+        "keywords": [
+            "product", "products", "item", "items", "sku", "product.product",
+        ],
+        "base_domain": [("active", "=", True)],
+        "key_fields": ["id", "name", "default_code", "list_price", "qty_available", "categ_id"],
+        "time_field": "create_date",
+        "partner_field": None,
+        "amount_field": "list_price",
+        "status_map": {
+            "active": [("active", "=", True)],
+            "archived": [("active", "=", False)],
+        },
+    },
+    {
+        "label": "employees",
+        "model": "hr.employee",
+        "keywords": ["employee", "employees", "staff", "worker", "workers", "hr.employee"],
+        "base_domain": [("active", "=", True)],
+        "key_fields": ["id", "name", "department_id", "job_title", "work_email"],
+        "time_field": "create_date",
+        "partner_field": None,
+        "amount_field": None,
+        "status_map": {
+            "active": [("active", "=", True)],
+            "archived": [("active", "=", False)],
+        },
+    },
+]
+
+
+def parse_nl_search_query(text):
+    """Parse a free-text search query into entity + Odoo domain. No LLM required.
+
+    Extracts: entity type, status, partner/name, time window, amount filter.
+    Returns: {"entity": {...}, "domain": [...], "interpretation": {...}}.
+    """
+    import re
+
+    q = normalize_text(text)
+    domain = []
+    filters = []
+
+    # --- Entity resolution: longest matching keyword wins ---
+    entity = None
+    best_len = -1
+    for ent in NL_SEARCH_ENTITIES:
+        for kw in ent["keywords"]:
+            kw_norm = " ".join(kw.lower().split())
+            if re.search(r"\b" + re.escape(kw_norm) + r"\b", q) and len(kw_norm) > best_len:
+                entity = dict(ent)
+                entity = {k: list(v) if isinstance(v, list) else v for k, v in ent.items()}
+                entity["matched_keyword"] = kw_norm
+                best_len = len(kw_norm)
+    if entity is None:
+        # Fallback to customers
+        entity = {k: list(v) if isinstance(v, list) else v for k, v in NL_SEARCH_ENTITIES[5].items()}
+        entity["matched_keyword"] = None
+
+    domain.extend(list(entity.get("base_domain") or []))
+
+    # --- Status filter ---
+    status_map = entity.get("status_map") or {}
+    status_applied = False
+
+    # Overdue: dynamic date at call time (cannot be precomputed)
+    if entity.get("overdue_domain") and re.search(r"\boverdue\b|\bpast\s*due\b|\blate\b", q):
+        today_str = str(odoo_fields.Date.today())
+        domain.extend([
+            ("state", "=", "posted"),
+            ("payment_state", "not in", ["paid", "in_payment"]),
+            ("invoice_date_due", "<", today_str),
+        ])
+        filters.append("status: overdue (past due, not paid)")
+        status_applied = True
+
+    if not status_applied:
+        matched_status = None
+        for kw in sorted(status_map.keys(), key=len, reverse=True):
+            if re.search(r"\b" + re.escape(kw) + r"\b", q):
+                matched_status = kw
+                break
+        if matched_status:
+            domain.extend(list(status_map[matched_status]))
+            filters.append(f"status: {matched_status}")
+
+    # --- Name / partner filter (uses original text for case-sensitive proper nouns) ---
+    partner_field = entity.get("partner_field")
+    name_match = None
+
+    # Quoted string takes priority
+    m_quoted = re.search(r'["\']([^"\']{2,})["\']', text)
+    if m_quoted:
+        name_match = m_quoted.group(1).strip()
+    else:
+        # Look for a proper-noun sequence after a preposition
+        m_named = re.search(
+            r'\b(?:for|from|by|of|named?|called|about|to)\s+([A-Z][A-Za-z0-9&.\s]{1,50}?)(?=\s+(?:that|which|where|with|in|on|at|and|or|above|below|over|under|this|last|today|yesterday)|\s*$)',
+            text,
+        )
+        if m_named:
+            name_match = m_named.group(1).strip()
+
+    if name_match:
+        search_field = partner_field if partner_field else "name"
+        domain.append((search_field, "ilike", name_match))
+        filters.append(f"name/partner: '{name_match}' (ilike {search_field})")
+
+    # --- Time window filter ---
+    time_field = entity.get("time_field") or "write_date"
+    since_dt = None
+
+    m_days = re.search(r"\blast\s+(\d+)\s+day", q)
+    if m_days:
+        since_dt = odoo_fields.Datetime.now() - timedelta(days=int(m_days.group(1)))
+        filters.append(f"time: last {m_days.group(1)} days")
+    elif re.search(r"\btoday\b", q):
+        since_dt = odoo_fields.Datetime.now() - timedelta(days=1)
+        filters.append("time: today (last 24h)")
+    elif re.search(r"\byesterday\b", q):
+        since_dt = odoo_fields.Datetime.now() - timedelta(days=2)
+        filters.append("time: yesterday")
+    elif re.search(r"\bthis\s+week\b|\blast\s+week\b", q):
+        since_dt = odoo_fields.Datetime.now() - timedelta(days=7)
+        filters.append("time: this week (last 7 days)")
+    elif re.search(r"\bthis\s+month\b|\blast\s+month\b", q):
+        since_dt = odoo_fields.Datetime.now() - timedelta(days=30)
+        filters.append("time: this month (last 30 days)")
+
+    if since_dt is not None:
+        domain.append((time_field, ">=", odoo_fields.Datetime.to_string(since_dt)))
+
+    # --- Amount filter ---
+    amount_field = entity.get("amount_field")
+
+    def parse_amount_str(s):
+        s = s.lower().replace(",", "").strip()
+        m = re.match(r"(\d+(?:\.\d+)?)\s*(k|m|thousand|million)?$", s)
+        if not m:
+            return None
+        val = float(m.group(1))
+        suffix = m.group(2) or ""
+        if suffix in ("k", "thousand"):
+            val *= 1000
+        elif suffix in ("m", "million"):
+            val *= 1000000
+        return val
+
+    if amount_field:
+        m_above = re.search(
+            r"\b(?:above|over|more\s+than|greater\s+than|exceeds?)\s+([\d,.]+\s*(?:k|m|thousand|million)?)\b", q
+        )
+        m_below = re.search(
+            r"\b(?:below|under|less\s+than|lower\s+than)\s+([\d,.]+\s*(?:k|m|thousand|million)?)\b", q
+        )
+        if m_above:
+            val = parse_amount_str(m_above.group(1))
+            if val is not None:
+                domain.append((amount_field, ">=", val))
+                filters.append(f"amount: >= {val:,.0f}")
+        elif m_below:
+            val = parse_amount_str(m_below.group(1))
+            if val is not None:
+                domain.append((amount_field, "<=", val))
+                filters.append(f"amount: <= {val:,.0f}")
+
+    if not filters:
+        filters.append("no specific filters — returning all records of this entity type")
+
+    return {
+        "entity": entity,
+        "domain": domain,
+        "interpretation": {
+            "entity": entity["label"],
+            "model": entity["model"],
+            "matched_keyword": entity.get("matched_keyword"),
+            "filters_applied": filters,
+            "summary": "; ".join(filters),
         },
     }
 

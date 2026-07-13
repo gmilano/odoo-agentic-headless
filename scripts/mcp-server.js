@@ -298,6 +298,36 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_nl_search",
+    description:
+      "Find Odoo records using natural language — no model names or domain filters needed. " +
+      "Supports 9 entity types: invoices/bills, sale orders, purchase orders, CRM opportunities, deliveries/shipments, customers, vendors, products, and employees. " +
+      "Understands status keywords (overdue, paid, confirmed, pending, cancelled), partner/name filters (e.g. 'for TechCorp'), " +
+      "time windows (today, this week, last 7 days), and amount filters (above 10000, under 5k). " +
+      "Examples: 'overdue invoices for TechCorp', 'confirmed sale orders this week above 5000', 'pending purchase orders from Globant', 'CRM opportunities won this month'.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: {
+          type: "string",
+          description:
+            "Natural language description of the records to find. Examples: 'overdue invoices', 'confirmed sale orders for Acme Corp this week', 'pending deliveries', 'products below 100'.",
+        },
+        limit: {
+          type: "integer",
+          description: "Max records to return (default 20, max 100).",
+          default: 20,
+        },
+        fields: {
+          type: "array",
+          items: { type: "string" },
+          description: "Additional Odoo field names to include beyond the entity defaults.",
+        },
+      },
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -458,6 +488,9 @@ async function callTool(name, args) {
     case "odoo_agent_digest":
       return callOdoo("/agentic/v1/agent_digest", args.period ? { period: args.period } : {});
 
+    case "odoo_nl_search":
+      return callOdoo("/agentic/v1/nl_search", args);
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -489,7 +522,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.23.0",
+        version: "19.0.1.24.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
