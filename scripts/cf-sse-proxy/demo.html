@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Odoo Agentic — SSE Live Events Demo</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #1a1d27;
+    --border: #2d3148;
+    --accent: #7c6aff;
+    --accent2: #36d9a0;
+    --warn: #f5a623;
+    --danger: #e05252;
+    --text: #e2e6f0;
+    --muted: #7d85a0;
+    --mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    padding: 18px 24px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  header h1 { font-size: 1rem; font-weight: 600; color: var(--text); }
+  header .badge {
+    font-size: 0.68rem;
+    padding: 2px 8px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    letter-spacing: 0.04em;
+    font-weight: 600;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 320px 1fr;
+    gap: 0;
+    flex: 1;
+    min-height: 0;
+  }
+  @media (max-width: 720px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .sidebar {
+    border-right: 1px solid var(--border);
+    padding: 20px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    overflow-y: auto;
+  }
+  .sidebar h2 { font-size: 0.75rem; font-weight: 600; color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; margin-bottom: 4px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 0.78rem; color: var(--muted); }
+  .field input {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    color: var(--text);
+    font-size: 0.82rem;
+    font-family: var(--mono);
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  .field input:focus { border-color: var(--accent); }
+  .field .hint { font-size: 0.7rem; color: var(--muted); line-height: 1.4; }
+
+  .status-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    font-size: 0.78rem;
+    font-weight: 500;
+  }
+  .dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.connected { background: var(--accent2); box-shadow: 0 0 6px var(--accent2); animation: pulse 2s infinite; }
+  .dot.connecting { background: var(--warn); animation: pulse 1s infinite; }
+  .dot.error { background: var(--danger); }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  .stats {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .stat {
+    background: var(--surface);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .stat .val { font-size: 1.4rem; font-weight: 700; font-family: var(--mono); color: var(--accent); }
+  .stat .lbl { font-size: 0.68rem; color: var(--muted); margin-top: 2px; }
+
+  .btn-row { display: flex; gap: 8px; }
+  button {
+    padding: 9px 16px;
+    border-radius: 7px;
+    border: none;
+    cursor: pointer;
+    font-size: 0.82rem;
+    font-weight: 600;
+    transition: opacity 0.15s, transform 0.1s;
+  }
+  button:active { transform: scale(0.97); }
+  button.primary { background: var(--accent); color: #fff; flex: 1; }
+  button.danger  { background: var(--danger); color: #fff; }
+  button.secondary { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  .main {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .log-header {
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .log-header h2 { font-size: 0.75rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .filter-row { display: flex; gap: 8px; align-items: center; }
+  .filter-row input {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    color: var(--text);
+    font-size: 0.78rem;
+    font-family: var(--mono);
+    outline: none;
+    width: 160px;
+  }
+  .filter-row input:focus { border-color: var(--accent); }
+
+  #event-log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 0.77rem;
+  }
+  .ev {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 12px;
+    display: grid;
+    grid-template-columns: auto auto 1fr;
+    gap: 8px;
+    align-items: start;
+    animation: fadeIn 0.18s ease;
+  }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; } }
+  .ev.type-connected    { border-left: 3px solid var(--accent2); }
+  .ev.type-business_event { border-left: 3px solid var(--accent); }
+  .ev.type-heartbeat    { border-left: 3px solid #3a3d55; opacity: 0.65; }
+  .ev.type-stream_end   { border-left: 3px solid var(--warn); }
+  .ev.type-error        { border-left: 3px solid var(--danger); }
+  .ev.type-system       { border-left: 3px solid var(--muted); font-style: italic; opacity: 0.7; }
+  .ev-ts { color: var(--muted); white-space: nowrap; font-size: 0.7rem; padding-top: 1px; }
+  .ev-tag {
+    font-size: 0.65rem;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 4px;
+    white-space: nowrap;
+    align-self: start;
+  }
+  .tag-connected    { background: #1a3d30; color: var(--accent2); }
+  .tag-business_event { background: #22204a; color: var(--accent); }
+  .tag-heartbeat    { background: #1e2030; color: var(--muted); }
+  .tag-stream_end   { background: #3a2e10; color: var(--warn); }
+  .tag-error        { background: #3a1c1c; color: var(--danger); }
+  .tag-system       { background: #1e2030; color: var(--muted); }
+  .ev-body { color: var(--text); line-height: 1.4; word-break: break-all; }
+  .ev-body pre { white-space: pre-wrap; }
+
+  .cursor-bar {
+    padding: 8px 20px;
+    border-top: 1px solid var(--border);
+    font-size: 0.7rem;
+    color: var(--muted);
+    font-family: var(--mono);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .cursor-bar span { color: var(--text); }
+
+  .empty-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+  .empty-state .icon { font-size: 2.5rem; opacity: 0.3; }
+</style>
+</head>
+<body>
+
+<header>
+  <span style="font-size:1.4rem">🐢</span>
+  <h1>Odoo Agentic Headless — SSE Live Events</h1>
+  <span class="badge">CF Worker Demo</span>
+</header>
+
+<div class="layout">
+  <!-- Sidebar: config + controls -->
+  <div class="sidebar">
+    <div>
+      <h2>Connection</h2>
+      <br>
+      <div class="status-bar">
+        <div class="dot" id="dot"></div>
+        <span id="status-text">Disconnected</span>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>Worker URL</label>
+      <input id="worker-url" type="text" value="https://odoo-agentic-sse.YOUR-ACCOUNT.workers.dev" placeholder="https://...workers.dev">
+      <div class="hint">The deployed CF Worker endpoint. For local testing use http://localhost:8787 with <code>wrangler dev</code>.</div>
+    </div>
+
+    <div class="field">
+      <label>Client Secret (optional)</label>
+      <input id="client-secret" type="password" placeholder="CF_CLIENT_SECRET value">
+      <div class="hint">Leave empty if CF_CLIENT_SECRET is not set on the Worker.</div>
+    </div>
+
+    <div class="field">
+      <label>Filter Domain</label>
+      <input id="filter-domain" type="text" placeholder="e.g. crm, sales, inventory">
+      <div class="hint">Comma-separated domain names to restrict events. Empty = all domains.</div>
+    </div>
+
+    <div class="field">
+      <label>max_polls (1–10)</label>
+      <input id="max-polls" type="number" min="1" max="10" value="3">
+    </div>
+
+    <div class="field">
+      <label>poll_interval seconds (1–10)</label>
+      <input id="poll-interval" type="number" min="1" max="10" value="4">
+    </div>
+
+    <div class="btn-row">
+      <button class="primary" id="btn-connect" onclick="connectStream()">Connect</button>
+      <button class="danger" id="btn-disconnect" onclick="disconnectStream()" disabled>Stop</button>
+    </div>
+    <button class="secondary" onclick="clearLog()">Clear Log</button>
+
+    <div>
+      <h2>Stats</h2>
+      <br>
+      <div class="stats">
+        <div class="stat"><div class="val" id="stat-events">0</div><div class="lbl">Events</div></div>
+        <div class="stat"><div class="val" id="stat-reconnects">0</div><div class="lbl">Reconnects</div></div>
+        <div class="stat"><div class="val" id="stat-hb">0</div><div class="lbl">Heartbeats</div></div>
+        <div class="stat"><div class="val" id="stat-errors">0</div><div class="lbl">Errors</div></div>
+      </div>
+    </div>
+
+    <div>
+      <h2>How It Works</h2>
+      <div style="font-size:0.75rem; color:var(--muted); line-height:1.6;">
+        Browser opens an <code>EventSource</code> to the CF Worker at
+        <code>/events/stream</code>. The Worker proxies to Odoo
+        <code>/agentic/v1/events/stream</code> using a server-side API key
+        — the browser never sees Odoo credentials.<br><br>
+        Each Worker invocation runs for <code>max_polls × poll_interval</code>
+        seconds then closes. EventSource auto-reconnects, sending
+        <code>Last-Event-ID</code> as a cursor so no events are missed.
+      </div>
+    </div>
+  </div>
+
+  <!-- Main: event log -->
+  <div class="main">
+    <div class="log-header">
+      <h2>Event Stream</h2>
+      <div class="filter-row">
+        <input id="log-filter" type="text" placeholder="Filter log..." oninput="applyFilter()">
+        <button class="secondary" onclick="togglePause()" id="btn-pause" style="padding:5px 12px; font-size:0.75rem;">⏸ Pause</button>
+      </div>
+    </div>
+
+    <div id="event-log">
+      <div class="empty-state" id="empty-state">
+        <div class="icon">📡</div>
+        <div>Configure the Worker URL and click <strong>Connect</strong></div>
+      </div>
+    </div>
+
+    <div class="cursor-bar">
+      <span style="color:var(--muted)">cursor:</span>
+      <span id="cursor-display">none</span>
+    </div>
+  </div>
+</div>
+
+<script>
+let es = null;
+let cursor = '';
+let stats = { events: 0, reconnects: 0, hb: 0, errors: 0 };
+let paused = false;
+let pendingEntries = [];
+let logEntries = [];
+
+function buildUrl() {
+  const base = document.getElementById('worker-url').value.trim().replace(/\/$/, '');
+  const maxPolls = document.getElementById('max-polls').value;
+  const pollInterval = document.getElementById('poll-interval').value;
+  const filterDomain = document.getElementById('filter-domain').value.trim();
+  const params = new URLSearchParams({
+    max_polls: maxPolls,
+    poll_interval: pollInterval,
+  });
+  if (cursor) params.set('since', cursor);
+  if (filterDomain) params.set('filter_domain', filterDomain);
+  return `${base}/events/stream?${params}`;
+}
+
+function setStatus(state, text) {
+  const dot = document.getElementById('dot');
+  dot.className = 'dot ' + state;
+  document.getElementById('status-text').textContent = text;
+}
+
+function updateStats() {
+  document.getElementById('stat-events').textContent = stats.events;
+  document.getElementById('stat-reconnects').textContent = stats.reconnects;
+  document.getElementById('stat-hb').textContent = stats.hb;
+  document.getElementById('stat-errors').textContent = stats.errors;
+}
+
+function ts() {
+  return new Date().toISOString().replace('T', ' ').replace(/\.\d+Z$/, 'Z');
+}
+
+function appendEntry(type, tag, body) {
+  const entry = { type, tag, body, ts: ts() };
+  logEntries.push(entry);
+  if (!paused) renderEntry(entry);
+  else pendingEntries.push(entry);
+}
+
+function renderEntry(entry) {
+  const log = document.getElementById('event-log');
+  const empty = document.getElementById('empty-state');
+  if (empty) empty.remove();
+
+  const filter = document.getElementById('log-filter').value.toLowerCase();
+  const text = (entry.tag + ' ' + entry.body).toLowerCase();
+  if (filter && !text.includes(filter)) return;
+
+  const el = document.createElement('div');
+  el.className = `ev type-${entry.type}`;
+
+  const tsEl = document.createElement('div');
+  tsEl.className = 'ev-ts';
+  tsEl.textContent = entry.ts;
+
+  const tagEl = document.createElement('div');
+  tagEl.className = `ev-tag tag-${entry.type}`;
+  tagEl.textContent = entry.tag;
+
+  const bodyEl = document.createElement('div');
+  bodyEl.className = 'ev-body';
+  // Pretty-print JSON bodies
+  let displayBody = entry.body;
+  try {
+    const parsed = JSON.parse(entry.body);
+    displayBody = JSON.stringify(parsed, null, 2);
+    const pre = document.createElement('pre');
+    pre.textContent = displayBody;
+    bodyEl.appendChild(pre);
+  } catch (_) {
+    bodyEl.textContent = displayBody;
+  }
+
+  el.appendChild(tsEl);
+  el.appendChild(tagEl);
+  el.appendChild(bodyEl);
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+}
+
+function applyFilter() {
+  const log = document.getElementById('event-log');
+  log.innerHTML = '';
+  if (logEntries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.id = 'empty-state';
+    empty.innerHTML = '<div class="icon">📡</div><div>Configure the Worker URL and click <strong>Connect</strong></div>';
+    log.appendChild(empty);
+    return;
+  }
+  logEntries.forEach(renderEntry);
+}
+
+function togglePause() {
+  paused = !paused;
+  const btn = document.getElementById('btn-pause');
+  if (paused) {
+    btn.textContent = '▶ Resume';
+    btn.style.background = 'var(--warn)';
+    btn.style.color = '#000';
+  } else {
+    btn.textContent = '⏸ Pause';
+    btn.style.background = '';
+    btn.style.color = '';
+    pendingEntries.forEach(renderEntry);
+    pendingEntries = [];
+  }
+}
+
+function connectStream() {
+  if (es) disconnectStream();
+
+  const secret = document.getElementById('client-secret').value.trim();
+
+  // EventSource doesn't support custom headers in all browsers.
+  // Strategy: if no secret, use plain EventSource.
+  // If secret is needed, fall back to fetch-based SSE reader.
+  if (secret) {
+    connectViaFetch(secret);
+  } else {
+    connectViaEventSource();
+  }
+
+  document.getElementById('btn-connect').disabled = true;
+  document.getElementById('btn-disconnect').disabled = false;
+}
+
+function connectViaEventSource() {
+  appendEntry('system', 'SYS', 'Opening EventSource (no auth)...');
+  setStatus('connecting', 'Connecting...');
+
+  es = new EventSource(buildUrl());
+
+  es.addEventListener('connected', e => {
+    setStatus('connected', 'Connected');
+    appendEntry('connected', 'connected', e.data);
+    if (e.lastEventId) {
+      cursor = e.lastEventId;
+      document.getElementById('cursor-display').textContent = cursor;
+    }
+    stats.reconnects++;
+    updateStats();
+  });
+
+  es.addEventListener('business_event', e => {
+    if (e.lastEventId) {
+      cursor = e.lastEventId;
+      document.getElementById('cursor-display').textContent = cursor;
+    }
+    stats.events++;
+    updateStats();
+    appendEntry('business_event', 'event', e.data);
+  });
+
+  es.addEventListener('heartbeat', e => {
+    stats.hb++;
+    updateStats();
+    appendEntry('heartbeat', 'hb', e.data);
+  });
+
+  es.addEventListener('stream_end', e => {
+    setStatus('connecting', 'Reconnecting...');
+    appendEntry('stream_end', 'end', e.data);
+    // EventSource will auto-reconnect using Last-Event-ID
+  });
+
+  es.addEventListener('odoo_unreachable', e => {
+    stats.errors++;
+    updateStats();
+    setStatus('connecting', 'Odoo unreachable — retrying...');
+    appendEntry('error', 'odoo_unreachable', e.data);
+  });
+
+  es.addEventListener('odoo_error', e => {
+    stats.errors++;
+    updateStats();
+    appendEntry('error', 'odoo_error', e.data);
+  });
+
+  es.addEventListener('proxy_error', e => {
+    stats.errors++;
+    updateStats();
+    appendEntry('error', 'proxy_error', e.data);
+  });
+
+  es.onerror = () => {
+    if (es && es.readyState === EventSource.CLOSED) {
+      setStatus('error', 'Closed');
+      appendEntry('system', 'SYS', 'EventSource closed unexpectedly.');
+    } else {
+      setStatus('connecting', 'Reconnecting...');
+    }
+  };
+}
+
+// Fetch-based SSE reader for when Authorization header is required
+async function connectViaFetch(secret) {
+  appendEntry('system', 'SYS', 'Opening fetch-based SSE with Authorization...');
+  setStatus('connecting', 'Connecting...');
+
+  let active = true;
+  window._fetchAbort = new AbortController();
+
+  const doFetch = async () => {
+    while (active) {
+      try {
+        const url = buildUrl();
+        const resp = await fetch(url, {
+          headers: {
+            Authorization: `Bearer ${secret}`,
+            Accept: 'text/event-stream',
+            ...(cursor ? { 'Last-Event-ID': cursor } : {}),
+          },
+          signal: window._fetchAbort.signal,
+        });
+
+        if (!resp.ok) {
+          const text = await resp.text();
+          stats.errors++;
+          updateStats();
+          appendEntry('error', `HTTP ${resp.status}`, text.slice(0, 200));
+          setStatus('error', `HTTP ${resp.status}`);
+          await sleep(5000);
+          continue;
+        }
+
+        setStatus('connected', 'Connected');
+        stats.reconnects++;
+        updateStats();
+
+        await readSSEStream(resp.body.getReader());
+        if (active) {
+          setStatus('connecting', 'Reconnecting...');
+          appendEntry('system', 'SYS', 'Stream ended. Reconnecting in 2s...');
+          await sleep(2000);
+        }
+      } catch (e) {
+        if (e.name === 'AbortError') break;
+        stats.errors++;
+        updateStats();
+        appendEntry('error', 'fetch_error', e.message);
+        setStatus('error', 'Fetch error');
+        await sleep(5000);
+      }
+    }
+  };
+
+  // Store cleanup handle on es-like object
+  es = {
+    close: () => {
+      active = false;
+      window._fetchAbort.abort();
+    },
+  };
+
+  doFetch();
+}
+
+async function readSSEStream(reader) {
+  const decoder = new TextDecoder();
+  let buf = '';
+  let evType = 'message';
+  let evData = '';
+  let evId = '';
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = lines.pop();
+
+    for (const raw of lines) {
+      const line = raw.trimEnd();
+      if (line === '') {
+        // Dispatch event
+        if (evData) {
+          if (evId) {
+            cursor = evId;
+            document.getElementById('cursor-display').textContent = cursor;
+          }
+          handleSSEEvent(evType, evData, evId);
+        }
+        evType = 'message'; evData = ''; evId = '';
+      } else if (line.startsWith('event:')) {
+        evType = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        evData = line.slice(5).trim();
+      } else if (line.startsWith('id:')) {
+        evId = line.slice(3).trim();
+      }
+      // retry: ignored — handled by reconnect loop
+    }
+  }
+}
+
+function handleSSEEvent(type, data) {
+  if (type === 'connected') {
+    appendEntry('connected', 'connected', data);
+  } else if (type === 'business_event') {
+    stats.events++;
+    updateStats();
+    appendEntry('business_event', 'event', data);
+  } else if (type === 'heartbeat') {
+    stats.hb++;
+    updateStats();
+    appendEntry('heartbeat', 'hb', data);
+  } else if (type === 'stream_end') {
+    appendEntry('stream_end', 'end', data);
+  } else if (['odoo_unreachable', 'odoo_error', 'proxy_error'].includes(type)) {
+    stats.errors++;
+    updateStats();
+    appendEntry('error', type, data);
+  } else {
+    appendEntry('system', type, data);
+  }
+}
+
+function disconnectStream() {
+  if (es) {
+    es.close();
+    es = null;
+  }
+  setStatus('', 'Disconnected');
+  appendEntry('system', 'SYS', 'Disconnected by user.');
+  document.getElementById('btn-connect').disabled = false;
+  document.getElementById('btn-disconnect').disabled = true;
+}
+
+function clearLog() {
+  logEntries = [];
+  pendingEntries = [];
+  const log = document.getElementById('event-log');
+  log.innerHTML = '<div class="empty-state" id="empty-state"><div class="icon">📡</div><div>Log cleared.</div></div>';
+}
+
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+</script>
+</body>
+</html>
