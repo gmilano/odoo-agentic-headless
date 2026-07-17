@@ -328,6 +328,37 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_entity_summary",
+    description:
+      "Deep-dive summary for a single Odoo record — the 'inspect one' complement to odoo_nl_search. " +
+      "Returns all key fields, counts of related records (order lines, deliveries, invoices, etc.), and recommended next-step actions. " +
+      "Accepts entity aliases so you don't need to know the Odoo model name: " +
+      "'invoice'/'bill' → account.move, 'sale_order' → sale.order, 'purchase_order' → purchase.order, " +
+      "'opportunity'/'lead' → crm.lead, 'delivery'/'shipment' → stock.picking, " +
+      "'customer'/'vendor'/'partner' → res.partner, 'product' → product.product, 'employee' → hr.employee. " +
+      "Typical workflow: call odoo_nl_search to find matching records, then call odoo_entity_summary with the returned id to inspect the most relevant one.",
+    inputSchema: {
+      type: "object",
+      required: ["model", "id"],
+      properties: {
+        model: {
+          type: "string",
+          description:
+            "Odoo model name (e.g. 'sale.order', 'account.move') or entity alias ('invoice', 'sale_order', 'opportunity', 'delivery', 'customer', 'product', 'employee').",
+        },
+        id: {
+          type: "integer",
+          description: "Integer ID of the record to inspect (from nl_search results or a prior search_read).",
+        },
+        fields: {
+          type: "array",
+          items: { type: "string" },
+          description: "Additional Odoo field names to include beyond the entity-specific key fields.",
+        },
+      },
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -491,6 +522,9 @@ async function callTool(name, args) {
     case "odoo_nl_search":
       return callOdoo("/agentic/v1/nl_search", args);
 
+    case "odoo_entity_summary":
+      return callOdoo("/agentic/v1/entity_summary", args);
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -522,7 +556,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.24.0",
+        version: "19.0.1.25.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

@@ -155,6 +155,15 @@ ALLOWED_OPERATIONS = [
         "notes": "Natural-language record search. Send 'query' like 'overdue invoices for TechCorp' or 'pending purchase orders this week' — the endpoint resolves the Odoo model, builds a domain, and returns matching records. No LLM required; rule-based entity/status/time/amount extraction. 8 entity types: invoices, sale orders, purchase orders, CRM opportunities, deliveries, customers, vendors, products, employees.",
     },
     {
+        "name": "entity_summary",
+        "endpoint": "/agentic/v1/entity_summary",
+        "method": "POST",
+        "risk": "low",
+        "effect": "read_single_record_with_key_fields_related_counts_and_action_hints",
+        "executes": False,
+        "notes": "Deep-dive summary for a single Odoo record. Pass 'model' (e.g. 'sale.order', or alias like 'invoice') and 'id' (integer). Returns all key fields, counts of related records (order lines, deliveries, invoices, etc.), and recommended next-step actions. Complements nl_search (find many) with inspect (detail one). Accepts 9 entity aliases: invoice/bill, sale_order, purchase_order, opportunity/lead, delivery/shipment, customer/vendor/partner, product, employee.",
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -235,6 +244,7 @@ READ_ONLY_OPERATIONS = {
     "agent_context",
     "agent_digest",
     "nl_search",
+    "entity_summary",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -274,6 +284,7 @@ READ_PLAN_OPERATION_NAMES = {
     "agent_context",
     "agent_digest",
     "nl_search",
+    "entity_summary",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -1839,6 +1850,114 @@ class AgenticHeadlessController(http.Controller):
             ),
         })
 
+    @http.route(
+        "/agentic/v1/entity_summary",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def entity_summary(self, **_kwargs):
+        """Deep-dive summary for a single Odoo record.
+
+        POST body:
+        - ``model`` (required): Odoo model name (e.g. "sale.order", "account.move")
+          or entity alias (e.g. "invoice", "sale_order", "opportunity", "delivery").
+        - ``id`` (required): integer record ID.
+        - ``fields`` (optional): list of additional Odoo field names to include.
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("search_read")
+        if profile_error:
+            return profile_error
+
+        payload = read_json()
+        if not isinstance(payload, dict):
+            return json_error("invalid_body", "POST body must be a JSON object.", 400)
+
+        raw_model = required_string(payload, "model")
+        if not raw_model:
+            return json_error("model_required", "Provide a 'model' string (e.g. 'sale.order') or alias (e.g. 'invoice').", 400)
+
+        model_name = ENTITY_SUMMARY_ALIASES.get(raw_model.lower().strip(), raw_model.strip())
+
+        raw_id = payload.get("id")
+        try:
+            record_id = int(raw_id)
+        except (TypeError, ValueError):
+            return json_error("id_required", "Provide an integer 'id' for the record.", 400)
+
+        extra_fields = payload.get("fields") or []
+        if not isinstance(extra_fields, list):
+            extra_fields = []
+
+        if not model_exists(model_name):
+            return json_error("model_not_found", f"Model '{model_name}' is not installed in this Odoo instance.", 404)
+
+        model = request.env[model_name].sudo()
+        try:
+            available_fields = model.fields_get(attributes=["type", "string"])
+        except Exception as exc:
+            return json_error("fields_get_failed", str(exc), 500)
+
+        config = ENTITY_SUMMARY_CONFIG.get(model_name, {})
+        key_fields = list(config.get("key_fields", ["name"]))
+
+        fields_to_fetch = []
+        for f in key_fields + extra_fields:
+            if f in available_fields and f not in fields_to_fetch:
+                fields_to_fetch.append(f)
+        for auto in ("id", "write_date", "create_date"):
+            if auto in available_fields and auto not in fields_to_fetch:
+                fields_to_fetch.append(auto)
+
+        try:
+            records = model.search_read([("id", "=", record_id)], fields=fields_to_fetch, limit=1)
+        except Exception as exc:
+            return json_error("read_failed", str(exc), 500)
+
+        if not records:
+            return json_error("not_found", f"No {model_name} record with id={record_id}.", 404)
+
+        record = records[0]
+
+        relations = []
+        for rel in config.get("relations", []):
+            rel_model_name = rel["model"]
+            if not model_exists(rel_model_name):
+                continue
+            try:
+                domain = [(rel["field"], "=", record_id)] + list(rel.get("extra_domain") or [])
+                count = request.env[rel_model_name].sudo().search_count(domain)
+                relations.append({
+                    "model": rel_model_name,
+                    "label": rel["label"],
+                    "count": count,
+                    "filter_domain": domain,
+                })
+            except Exception:
+                pass
+
+        default_hints = [
+            "Use /agentic/v1/action_plan to plan follow-up operations on this record.",
+            "Use /agentic/v1/approval_requests to create an approval before any write.",
+        ]
+
+        return json_response({
+            "ok": True,
+            "model": model_name,
+            "id": record_id,
+            "entity_label": config.get("label", model_name),
+            "record": jsonable(record),
+            "fields_returned": fields_to_fetch,
+            "relations": relations,
+            "action_hints": config.get("action_hints", default_hints),
+        })
+
 
 def _digest_alerts(metrics, approvals, delivery, inventory, cash, pipeline, revenue):
     """Build a list of ranked alerts from cockpit data, ordered critical → warning → info."""
@@ -3380,6 +3499,176 @@ def parse_nl_search_query(text):
             "summary": "; ".join(filters),
         },
     }
+
+
+ENTITY_SUMMARY_ALIASES = {
+    "invoice": "account.move",
+    "bill": "account.move",
+    "sale_order": "sale.order",
+    "purchase_order": "purchase.order",
+    "opportunity": "crm.lead",
+    "lead": "crm.lead",
+    "delivery": "stock.picking",
+    "shipment": "stock.picking",
+    "picking": "stock.picking",
+    "receipt": "stock.picking",
+    "customer": "res.partner",
+    "vendor": "res.partner",
+    "partner": "res.partner",
+    "product": "product.product",
+    "employee": "hr.employee",
+}
+
+ENTITY_SUMMARY_CONFIG = {
+    "account.move": {
+        "label": "Invoice / Bill",
+        "key_fields": [
+            "name", "move_type", "state", "payment_state", "partner_id",
+            "amount_total", "amount_residual", "currency_id",
+            "invoice_date", "invoice_date_due", "ref", "journal_id", "user_id",
+        ],
+        "relations": [
+            {
+                "model": "account.move.line",
+                "label": "invoice lines",
+                "field": "move_id",
+                "extra_domain": [("display_type", "=", "product")],
+            },
+        ],
+        "action_hints": [
+            "Use /agentic/v1/nl_search with 'sale orders for <partner>' to find the originating orders.",
+            "Use /agentic/v1/approval_requests before any financial write on this invoice.",
+            "Use /agentic/v1/action_plan with 'register payment for invoice <name>' to plan payment.",
+        ],
+    },
+    "sale.order": {
+        "label": "Sale Order",
+        "key_fields": [
+            "name", "state", "partner_id", "amount_total", "currency_id",
+            "date_order", "commitment_date", "user_id", "team_id",
+            "client_order_ref", "payment_term_id",
+        ],
+        "relations": [
+            {"model": "sale.order.line", "label": "order lines", "field": "order_id"},
+            {"model": "stock.picking", "label": "deliveries", "field": "sale_id"},
+        ],
+        "action_hints": [
+            "Use /agentic/v1/nl_search with 'invoices for <partner>' to find related invoices.",
+            "Use /agentic/v1/action_plan with 'confirm sale order <name>' to plan state transition.",
+            "Use /agentic/v1/approval_requests before any write that changes the order state.",
+        ],
+    },
+    "purchase.order": {
+        "label": "Purchase Order",
+        "key_fields": [
+            "name", "state", "partner_id", "amount_total", "currency_id",
+            "date_order", "date_approve", "date_planned", "user_id", "payment_term_id",
+        ],
+        "relations": [
+            {"model": "purchase.order.line", "label": "order lines", "field": "order_id"},
+            {"model": "stock.picking", "label": "receipts", "field": "purchase_id"},
+        ],
+        "action_hints": [
+            "Use /agentic/v1/nl_search with 'bills for <vendor>' to find related vendor bills.",
+            "Use /agentic/v1/action_plan with 'confirm purchase order <name>' to plan approval.",
+        ],
+    },
+    "crm.lead": {
+        "label": "CRM Opportunity",
+        "key_fields": [
+            "name", "stage_id", "partner_id", "expected_revenue", "probability",
+            "date_deadline", "user_id", "team_id", "priority", "email_from", "phone",
+        ],
+        "relations": [],
+        "action_hints": [
+            "Use /agentic/v1/nl_search with 'sale orders for <partner>' to find existing orders.",
+            "Use /agentic/v1/action_plan with 'convert opportunity <name> to sale order' to plan conversion.",
+        ],
+    },
+    "stock.picking": {
+        "label": "Delivery / Receipt",
+        "key_fields": [
+            "name", "state", "partner_id", "picking_type_id", "origin",
+            "scheduled_date", "date_done", "location_id", "location_dest_id",
+        ],
+        "relations": [
+            {"model": "stock.move", "label": "move lines", "field": "picking_id"},
+        ],
+        "action_hints": [
+            "Use /agentic/v1/nl_search with 'sale orders for <partner>' to find the originating order.",
+            "Use /agentic/v1/action_plan with 'validate delivery <name>' to plan validation.",
+            "Use /agentic/v1/approval_requests before any write on a confirmed delivery.",
+        ],
+    },
+    "res.partner": {
+        "label": "Customer / Vendor",
+        "key_fields": [
+            "name", "is_company", "customer_rank", "supplier_rank",
+            "email", "phone", "street", "city", "country_id", "vat", "lang", "user_id",
+        ],
+        "relations": [
+            {
+                "model": "sale.order",
+                "label": "sale orders",
+                "field": "partner_id",
+                "extra_domain": [("state", "not in", ["cancel"])],
+            },
+            {
+                "model": "account.move",
+                "label": "invoices",
+                "field": "partner_id",
+                "extra_domain": [("move_type", "in", ["out_invoice", "out_refund"])],
+            },
+            {
+                "model": "purchase.order",
+                "label": "purchase orders",
+                "field": "partner_id",
+                "extra_domain": [("state", "not in", ["cancel"])],
+            },
+        ],
+        "action_hints": [
+            "Use /agentic/v1/nl_search with 'overdue invoices for <name>' to surface payment risk.",
+            "Use /agentic/v1/nl_search with 'confirmed sale orders for <name>' to review active business.",
+        ],
+    },
+    "product.product": {
+        "label": "Product",
+        "key_fields": [
+            "name", "type", "categ_id", "list_price", "standard_price",
+            "uom_id", "active", "barcode", "default_code", "qty_available", "virtual_available",
+        ],
+        "relations": [
+            {"model": "sale.order.line", "label": "sale order lines", "field": "product_id"},
+            {"model": "purchase.order.line", "label": "purchase order lines", "field": "product_id"},
+        ],
+        "action_hints": [
+            "Use /agentic/v1/nl_search with 'products below <qty>' to scan stock risk.",
+            "Use /agentic/v1/action_plan with 'create purchase order for <product>' if stock is low.",
+        ],
+    },
+    "product.template": {
+        "label": "Product Template",
+        "key_fields": [
+            "name", "type", "categ_id", "list_price", "standard_price",
+            "uom_id", "active", "barcode", "default_code", "qty_available", "virtual_available",
+        ],
+        "relations": [],
+        "action_hints": [
+            "Use /agentic/v1/nl_search to find sale or purchase orders referencing this product.",
+        ],
+    },
+    "hr.employee": {
+        "label": "Employee",
+        "key_fields": [
+            "name", "job_id", "department_id", "parent_id", "work_email",
+            "mobile_phone", "company_id", "active", "job_title",
+        ],
+        "relations": [],
+        "action_hints": [
+            "Use /agentic/v1/schema to explore available HR models and their fields.",
+        ],
+    },
+}
 
 
 def audit_log_domain(payload):
