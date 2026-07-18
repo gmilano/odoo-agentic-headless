@@ -359,6 +359,49 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_entity_timeline",
+    description:
+      "Ordered API-layer event history for a single Odoo record. " +
+      "Completes the entity inspection story: odoo_nl_search (find) → odoo_entity_summary (current state) → odoo_entity_timeline (what changed and when). " +
+      "Returns agentic.request.log entries that reference this record — writes, reads, execute_plan runs — ordered newest-first. " +
+      "Accepts the same model aliases as odoo_entity_summary. " +
+      "Optional: 'limit' (default 20, max 100), 'since'/'until' ISO-8601 timestamps to narrow the window, 'include_payloads' to get raw JSON. " +
+      "Note: covers API-layer changes only; direct Odoo UI edits or DB changes are not in the audit log.",
+    inputSchema: {
+      type: "object",
+      required: ["model", "id"],
+      properties: {
+        model: {
+          type: "string",
+          description:
+            "Odoo model name (e.g. 'sale.order') or entity alias ('invoice', 'sale_order', 'opportunity', 'delivery', 'customer', 'product', 'employee').",
+        },
+        id: {
+          type: "integer",
+          description: "Integer ID of the record whose API history to retrieve.",
+        },
+        limit: {
+          type: "integer",
+          description: "Max timeline entries to return (default 20, max 100).",
+          default: 20,
+        },
+        since: {
+          type: "string",
+          description: "ISO-8601 timestamp — only events at or after this time.",
+        },
+        until: {
+          type: "string",
+          description: "ISO-8601 timestamp — only events at or before this time.",
+        },
+        include_payloads: {
+          type: "boolean",
+          description: "Include raw payload and response JSON in each timeline entry.",
+          default: false,
+        },
+      },
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -525,6 +568,9 @@ async function callTool(name, args) {
     case "odoo_entity_summary":
       return callOdoo("/agentic/v1/entity_summary", args);
 
+    case "odoo_entity_timeline":
+      return callOdoo("/agentic/v1/entity_timeline", args);
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -556,7 +602,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.25.0",
+        version: "19.0.1.26.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

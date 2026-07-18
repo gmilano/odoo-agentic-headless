@@ -164,6 +164,15 @@ ALLOWED_OPERATIONS = [
         "notes": "Deep-dive summary for a single Odoo record. Pass 'model' (e.g. 'sale.order', or alias like 'invoice') and 'id' (integer). Returns all key fields, counts of related records (order lines, deliveries, invoices, etc.), and recommended next-step actions. Complements nl_search (find many) with inspect (detail one). Accepts 9 entity aliases: invoice/bill, sale_order, purchase_order, opportunity/lead, delivery/shipment, customer/vendor/partner, product, employee.",
     },
     {
+        "name": "entity_timeline",
+        "endpoint": "/agentic/v1/entity_timeline",
+        "method": "POST",
+        "risk": "low",
+        "effect": "read_api_audit_history_for_a_single_record",
+        "executes": False,
+        "notes": "Ordered API-layer event history for a single Odoo record. Pass 'model' (or alias) and 'id'. Returns agentic.request.log entries that reference this record, ordered newest-first. Completes the entity inspection story: nl_search (find) → entity_summary (state now) → entity_timeline (what changed and when). Optional params: 'limit' (default 20, max 100), 'since'/'until' ISO-8601 timestamps, 'include_payloads' bool.",
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -245,6 +254,7 @@ READ_ONLY_OPERATIONS = {
     "agent_digest",
     "nl_search",
     "entity_summary",
+    "entity_timeline",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -285,6 +295,7 @@ READ_PLAN_OPERATION_NAMES = {
     "agent_digest",
     "nl_search",
     "entity_summary",
+    "entity_timeline",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -1957,6 +1968,243 @@ class AgenticHeadlessController(http.Controller):
             "relations": relations,
             "action_hints": config.get("action_hints", default_hints),
         })
+
+    @http.route(
+        "/agentic/v1/entity_timeline",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def entity_timeline(self, **_kwargs):
+        """Ordered API-layer event history for a single Odoo record.
+
+        POST body:
+        - ``model`` (required): Odoo model name or entity alias (same aliases as entity_summary).
+        - ``id`` (required): integer record ID.
+        - ``limit`` (optional): max entries to return (default 20, max 100).
+        - ``since`` (optional): ISO-8601 timestamp — only events at or after this time.
+        - ``until`` (optional): ISO-8601 timestamp — only events at or before this time.
+        - ``include_payloads`` (optional): bool — include raw payload/response JSON in each entry.
+
+        Source: ``agentic.request.log``. Covers API-layer activity only (not Odoo UI changes).
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("search_read")
+        if profile_error:
+            return profile_error
+
+        payload = read_json()
+        if not isinstance(payload, dict):
+            return json_error("invalid_body", "POST body must be a JSON object.", 400)
+
+        raw_model = required_string(payload, "model")
+        if not raw_model:
+            return json_error("model_required", "Provide a 'model' string or alias (e.g. 'sale.order', 'invoice').", 400)
+
+        model_name = ENTITY_SUMMARY_ALIASES.get(raw_model.lower().strip(), raw_model.strip())
+
+        raw_id = payload.get("id")
+        try:
+            record_id = int(raw_id)
+        except (TypeError, ValueError):
+            return json_error("id_required", "Provide an integer 'id' for the record.", 400)
+
+        raw_limit = payload.get("limit", 20)
+        try:
+            limit = max(1, min(100, int(raw_limit)))
+        except (TypeError, ValueError):
+            limit = 20
+
+        include_payloads = bool(payload.get("include_payloads", False))
+
+        if not model_exists("agentic.request.log") or not table_exists("agentic_request_log"):
+            return json_error("audit_log_unavailable", "The agentic.request.log model is not installed yet.", 503)
+
+        domain = [("model_name", "=", model_name)]
+        since_str = required_string(payload, "since")
+        until_str = required_string(payload, "until")
+        if since_str:
+            domain.append(("create_date", ">=", since_str))
+        if until_str:
+            domain.append(("create_date", "<=", until_str))
+
+        # Fetch a wider window of model-scoped logs and filter client-side to
+        # entries that reference this specific record_id in their payload or response.
+        internal_limit = min(500, limit * 20)
+        try:
+            logs = request.env["agentic.request.log"].sudo().search(
+                domain,
+                limit=internal_limit,
+                order="create_date desc, id desc",
+            )
+            total_model_logs = request.env["agentic.request.log"].sudo().search_count(domain)
+        except Exception as exc:
+            return json_error("audit_query_failed", str(exc), 500)
+
+        entity_label = ENTITY_SUMMARY_CONFIG.get(model_name, {}).get("label", model_name)
+
+        timeline = []
+        for log in logs:
+            if len(timeline) >= limit:
+                break
+            entry = _entity_timeline_parse_log(log, record_id, include_payloads)
+            if entry is not None:
+                timeline.append(entry)
+
+        return json_response({
+            "ok": True,
+            "model": model_name,
+            "id": record_id,
+            "entity_label": entity_label,
+            "timeline": timeline,
+            "returned": len(timeline),
+            "limit": limit,
+            "total_model_api_events": total_model_logs,
+            "source": "agentic.request.log",
+            "note": "API-layer history only. Odoo UI changes or direct DB writes are not captured here.",
+        })
+
+
+def _entity_timeline_parse_log(log, record_id, include_payloads):
+    """Return a timeline entry dict if this log entry references record_id, else None."""
+    try:
+        payload_data = json.loads(log.payload_json or "{}")
+    except (ValueError, TypeError):
+        payload_data = {}
+    try:
+        response_data = json.loads(log.response_json or "{}")
+    except (ValueError, TypeError):
+        response_data = {}
+
+    matched = _entity_timeline_id_in_payload(payload_data, record_id) or \
+              _entity_timeline_id_in_response(response_data, record_id)
+
+    if not matched:
+        return None
+
+    entry = {
+        "id": log.id,
+        "timestamp": jsonable(log.create_date),
+        "endpoint": log.endpoint,
+        "operation": log.operation,
+        "ok": log.ok,
+        "status_code": log.status_code,
+        "authenticated": log.authenticated,
+        "summary": _entity_timeline_summary(log, payload_data, response_data),
+        "approval_reference": _entity_timeline_extract_approval_ref(payload_data, response_data),
+    }
+    if include_payloads:
+        entry["payload"] = payload_data
+        entry["response"] = response_data
+    return entry
+
+
+def _entity_timeline_id_in_payload(data, record_id):
+    """True if the payload JSON references this record_id in a write/search context."""
+    if not isinstance(data, dict):
+        return False
+    # Direct write: {"id": N, ...}
+    if data.get("id") == record_id:
+        return True
+    # Multi-write: {"ids": [N, ...], ...}
+    ids = data.get("ids")
+    if isinstance(ids, list) and record_id in ids:
+        return True
+    # execute_plan operations list
+    for op in data.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        if op.get("id") == record_id:
+            return True
+        op_ids = op.get("ids")
+        if isinstance(op_ids, list) and record_id in op_ids:
+            return True
+    # Domain search: [("id", "=", N)] or [["id", "=", N]]
+    domain = data.get("domain")
+    if isinstance(domain, list):
+        for clause in domain:
+            if isinstance(clause, (list, tuple)) and len(clause) == 3:
+                if clause[0] == "id" and clause[2] == record_id:
+                    return True
+    return False
+
+
+def _entity_timeline_id_in_response(data, record_id):
+    """True if the response JSON references this record_id (create result, write result, search result)."""
+    if not isinstance(data, dict):
+        return False
+    # execute_plan rollback_hints / created_id / updated_ids
+    for hint in data.get("rollback_hints") or []:
+        if not isinstance(hint, dict):
+            continue
+        if hint.get("created_id") == record_id:
+            return True
+        if record_id in (hint.get("updated_ids") or []):
+            return True
+    # Direct create result: {"id": N}
+    if data.get("id") == record_id:
+        return True
+    # search_read result: {"records": [{"id": N, ...}, ...]}
+    for rec in data.get("records") or []:
+        if isinstance(rec, dict) and rec.get("id") == record_id:
+            return True
+    # results list (execute_plan per-op results)
+    for res in data.get("results") or []:
+        if isinstance(res, dict):
+            if res.get("id") == record_id:
+                return True
+            if record_id in (res.get("ids") or []):
+                return True
+    return False
+
+
+def _entity_timeline_summary(log, payload_data, response_data):
+    """One-line human summary for a timeline entry."""
+    op = log.operation or ""
+    endpoint = log.endpoint or ""
+    short_ep = endpoint.split("/")[-1] if "/" in endpoint else endpoint
+    if not log.ok:
+        err = response_data.get("error_code") or log.error_code or "error"
+        return f"Failed {op or short_ep}: {err}"
+    if op == "create":
+        return f"Record created via {short_ep}"
+    if op == "write":
+        written_fields = list((payload_data.get("values") or {}).keys())
+        if written_fields:
+            fields_str = ", ".join(written_fields[:4])
+            if len(written_fields) > 4:
+                fields_str += f" (+{len(written_fields) - 4} more)"
+            return f"Fields updated via {short_ep}: {fields_str}"
+        return f"Record updated via {short_ep}"
+    if op == "search_read":
+        return f"Record read via {short_ep}"
+    if "execute_plan" in endpoint:
+        ref = _entity_timeline_extract_approval_ref(payload_data, response_data)
+        if ref:
+            return f"Executed as part of approved plan {ref}"
+        return "Executed as part of approved plan"
+    return f"{op or short_ep} via {short_ep}"
+
+
+def _entity_timeline_extract_approval_ref(payload_data, response_data):
+    """Extract an AHR-... approval reference from payload or response if present."""
+    for data in (payload_data, response_data):
+        if not isinstance(data, dict):
+            continue
+        ref = data.get("approval_reference")
+        if ref and str(ref).startswith("AHR-"):
+            return ref
+        plan = data.get("plan")
+        if isinstance(plan, dict):
+            ref = plan.get("approval_reference")
+            if ref and str(ref).startswith("AHR-"):
+                return ref
+    return None
 
 
 def _digest_alerts(metrics, approvals, delivery, inventory, cash, pipeline, revenue):
