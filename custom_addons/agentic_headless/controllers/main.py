@@ -2929,7 +2929,7 @@ def build_okf_bundle(sample_limit):
     files = [
         okf_file(
             "index.md",
-            okf_root_index(generated_at, company, surface),
+            okf_root_index(generated_at, company, surface, ENTITY_SUMMARY_CONFIG),
         ),
         okf_file(
             "log.md",
@@ -2964,8 +2964,16 @@ def build_okf_bundle(sample_limit):
         ),
     ]
 
+    reverse_aliases = {}
+    for alias, model_name in ENTITY_SUMMARY_ALIASES.items():
+        reverse_aliases.setdefault(model_name, []).append(alias)
+
     files.extend(okf_domain_file(item, generated_at) for item in surface)
     files.extend(okf_operation_file(operation, generated_at) for operation in ALLOWED_OPERATIONS)
+    files.extend(
+        okf_entity_file(model_name, config, reverse_aliases.get(model_name, []), generated_at)
+        for model_name, config in ENTITY_SUMMARY_CONFIG.items()
+    )
     return {
         "bundle_name": "odoo-agentic-headless",
         "generated_at": generated_at,
@@ -2981,9 +2989,16 @@ def okf_file(path, content):
     }
 
 
-def okf_root_index(generated_at, company, surface):
+def okf_root_index(generated_at, company, surface, entity_config=None):
     company_name = company.get("name") if company else "Unknown company"
     available = [item for item in surface if item["available"]]
+    entity_lines = []
+    if entity_config:
+        for model_name, cfg in entity_config.items():
+            slug = model_name.replace(".", "_")
+            entity_lines.append(
+                f"* [{cfg['label']}](entities/{slug}.md) - `{model_name}`"
+            )
     return "\n".join([
         "---",
         'okf_version: "0.1"',
@@ -2996,6 +3011,10 @@ def okf_root_index(generated_at, company, surface):
         "",
         "* [Company](business/company.md) - Current Odoo company context.",
         "* [Capabilities](business/capabilities.md) - Agent-facing API operations, models, and guardrails.",
+        "",
+        "# Entities",
+        "",
+        *entity_lines,
         "",
         "# Domains",
         "",
@@ -3185,6 +3204,89 @@ def okf_operation_body(operation):
         "",
         "* [Capabilities](/business/capabilities.md)",
     ])
+    return "\n".join(lines)
+
+
+def _erp_domain_slug_for_model(model_name):
+    for catalog_model, domain_slug, _fields in ERP_MODEL_CATALOG:
+        if catalog_model == model_name:
+            return domain_slug
+    return None
+
+
+def okf_entity_file(model_name, config, aliases, generated_at):
+    slug = model_name.replace(".", "_")
+    label = config.get("label", model_name)
+    return okf_file(
+        f"entities/{slug}.md",
+        okf_concept(
+            {
+                "type": "Odoo Entity",
+                "title": label,
+                "description": f"Entity inspection schema for Odoo model `{model_name}`. Use with /agentic/v1/entity_summary and /agentic/v1/entity_timeline.",
+                "resource": f"odoo://entity/{model_name}",
+                "tags": ["odoo", "entity", model_name],
+                "timestamp": generated_at,
+            },
+            okf_entity_body(model_name, config, aliases),
+        ),
+    )
+
+
+def okf_entity_body(model_name, config, aliases):
+    label = config.get("label", model_name)
+    key_fields = config.get("key_fields", [])
+    relations = config.get("relations", [])
+    action_hints = config.get("action_hints", [])
+    domain_slug = _erp_domain_slug_for_model(model_name)
+
+    lines = [
+        "# Summary",
+        "",
+        f"* Model: `{model_name}`",
+        f"* Label: {label}",
+    ]
+    if aliases:
+        lines.append(f"* Aliases: {', '.join(f'`{a}`' for a in sorted(aliases))}")
+    lines.extend([
+        "",
+        "# Key Fields",
+        "",
+        "| Field |",
+        "|-------|",
+        *[f"| `{field}` |" for field in key_fields],
+        "",
+    ])
+    if relations:
+        lines.extend([
+            "# Relations",
+            "",
+            *[
+                f"* `{r['model']}` — {r['label']} (via `{r['field']}`)"
+                for r in relations
+            ],
+            "",
+        ])
+    if action_hints:
+        lines.extend([
+            "# Agent Action Hints",
+            "",
+            *[f"* {hint}" for hint in action_hints],
+            "",
+        ])
+    lines.extend([
+        "# Inspection Endpoints",
+        "",
+        "* `POST /agentic/v1/entity_summary` — current state snapshot for a single record.",
+        "* `POST /agentic/v1/entity_timeline` — ordered write history for a record from the audit log.",
+        "* `POST /agentic/v1/nl_search` — find records of this type using natural language.",
+        "",
+        "# Related Concepts",
+        "",
+        "* [Capabilities](/business/capabilities.md)",
+    ])
+    if domain_slug:
+        lines.append(f"* [{domain_slug}](/domains/{domain_slug}.md)")
     return "\n".join(lines)
 
 
