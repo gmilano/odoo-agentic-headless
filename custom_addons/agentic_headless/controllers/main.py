@@ -173,6 +173,15 @@ ALLOWED_OPERATIONS = [
         "notes": "Ordered API-layer event history for a single Odoo record. Pass 'model' (or alias) and 'id'. Returns agentic.request.log entries that reference this record, ordered newest-first. Completes the entity inspection story: nl_search (find) → entity_summary (state now) → entity_timeline (what changed and when). Optional params: 'limit' (default 20, max 100), 'since'/'until' ISO-8601 timestamps, 'include_payloads' bool.",
     },
     {
+        "name": "batch_entity_summary",
+        "endpoint": "/agentic/v1/batch_entity_summary",
+        "method": "POST",
+        "risk": "low",
+        "effect": "read_multiple_records_with_key_fields_related_counts_and_action_hints",
+        "executes": False,
+        "notes": "Bulk version of entity_summary. Pass 'entities': list of {model, id} objects (up to 20). Optional 'fields' list adds extra fields to every record. Returns results array with one entry per input; each entry is either a full entity_summary (ok=true) or an error object (ok=false). Eliminates the need for N serial entity_summary calls after nl_search returns multiple records.",
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -255,6 +264,7 @@ READ_ONLY_OPERATIONS = {
     "nl_search",
     "entity_summary",
     "entity_timeline",
+    "batch_entity_summary",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -296,6 +306,7 @@ READ_PLAN_OPERATION_NAMES = {
     "nl_search",
     "entity_summary",
     "entity_timeline",
+    "batch_entity_summary",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -1967,6 +1978,207 @@ class AgenticHeadlessController(http.Controller):
             "fields_returned": fields_to_fetch,
             "relations": relations,
             "action_hints": config.get("action_hints", default_hints),
+        })
+
+    @http.route(
+        "/agentic/v1/batch_entity_summary",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def batch_entity_summary(self, **_kwargs):
+        """Bulk entity summary: inspect up to 20 records in one call.
+
+        POST body:
+        - ``entities`` (required): list of {model, id} objects. Model may be an alias.
+        - ``fields`` (optional): extra field names to include in every record.
+
+        Returns a results array with one entry per input entity, each either a
+        full entity_summary payload (ok=True) or an error object (ok=False).
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("search_read")
+        if profile_error:
+            return profile_error
+
+        payload = read_json()
+        if not isinstance(payload, dict):
+            return json_error("invalid_body", "POST body must be a JSON object.", 400)
+
+        entities_input = payload.get("entities")
+        if not isinstance(entities_input, list) or not entities_input:
+            return json_error(
+                "entities_required",
+                "Provide 'entities': a non-empty list of {model, id} objects.",
+                400,
+            )
+
+        MAX_BATCH = 20
+        if len(entities_input) > MAX_BATCH:
+            return json_error(
+                "batch_too_large",
+                f"Maximum {MAX_BATCH} entities per request. Received {len(entities_input)}.",
+                400,
+            )
+
+        extra_fields = payload.get("fields") or []
+        if not isinstance(extra_fields, list):
+            extra_fields = []
+
+        results = []
+        ok_count = 0
+        error_count = 0
+
+        for idx, item in enumerate(entities_input):
+            if not isinstance(item, dict):
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "error": "invalid_item",
+                    "detail": "Each entity must be a {model, id} object.",
+                })
+                error_count += 1
+                continue
+
+            raw_model = item.get("model", "")
+            raw_id = item.get("id")
+
+            if not raw_model:
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "error": "model_required",
+                    "detail": "Each entity must include a 'model' string.",
+                })
+                error_count += 1
+                continue
+
+            try:
+                record_id = int(raw_id)
+            except (TypeError, ValueError):
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "model": raw_model,
+                    "error": "id_required",
+                    "detail": "Each entity must include an integer 'id'.",
+                })
+                error_count += 1
+                continue
+
+            model_name = ENTITY_SUMMARY_ALIASES.get(raw_model.lower().strip(), raw_model.strip())
+
+            if not model_exists(model_name):
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "model": model_name,
+                    "id": record_id,
+                    "error": "model_not_found",
+                    "detail": f"Model '{model_name}' is not installed in this Odoo instance.",
+                })
+                error_count += 1
+                continue
+
+            try:
+                model = request.env[model_name].sudo()
+                available_fields = model.fields_get(attributes=["type", "string"])
+            except Exception as exc:
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "model": model_name,
+                    "id": record_id,
+                    "error": "fields_get_failed",
+                    "detail": str(exc),
+                })
+                error_count += 1
+                continue
+
+            config = ENTITY_SUMMARY_CONFIG.get(model_name, {})
+            key_fields = list(config.get("key_fields", ["name"]))
+
+            fields_to_fetch = []
+            for f in key_fields + extra_fields:
+                if f in available_fields and f not in fields_to_fetch:
+                    fields_to_fetch.append(f)
+            for auto in ("id", "write_date", "create_date"):
+                if auto in available_fields and auto not in fields_to_fetch:
+                    fields_to_fetch.append(auto)
+
+            try:
+                records = model.search_read([("id", "=", record_id)], fields=fields_to_fetch, limit=1)
+            except Exception as exc:
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "model": model_name,
+                    "id": record_id,
+                    "error": "read_failed",
+                    "detail": str(exc),
+                })
+                error_count += 1
+                continue
+
+            if not records:
+                results.append({
+                    "ok": False,
+                    "index": idx,
+                    "model": model_name,
+                    "id": record_id,
+                    "error": "not_found",
+                    "detail": f"No {model_name} record with id={record_id}.",
+                })
+                error_count += 1
+                continue
+
+            record = records[0]
+            relations = []
+            for rel in config.get("relations", []):
+                rel_model_name = rel["model"]
+                if not model_exists(rel_model_name):
+                    continue
+                try:
+                    domain = [(rel["field"], "=", record_id)] + list(rel.get("extra_domain") or [])
+                    count = request.env[rel_model_name].sudo().search_count(domain)
+                    relations.append({
+                        "model": rel_model_name,
+                        "label": rel["label"],
+                        "count": count,
+                        "filter_domain": domain,
+                    })
+                except Exception:
+                    pass
+
+            default_hints = [
+                "Use /agentic/v1/action_plan to plan follow-up operations on this record.",
+                "Use /agentic/v1/approval_requests to create an approval before any write.",
+            ]
+
+            results.append({
+                "ok": True,
+                "index": idx,
+                "model": model_name,
+                "id": record_id,
+                "entity_label": config.get("label", model_name),
+                "record": jsonable(record),
+                "fields_returned": fields_to_fetch,
+                "relations": relations,
+                "action_hints": config.get("action_hints", default_hints),
+            })
+            ok_count += 1
+
+        return json_response({
+            "ok": True,
+            "total": len(entities_input),
+            "ok_count": ok_count,
+            "error_count": error_count,
+            "results": results,
         })
 
     @http.route(

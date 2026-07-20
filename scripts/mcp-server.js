@@ -402,6 +402,49 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_batch_entity_summary",
+    description:
+      "Bulk entity summary: inspect up to 20 Odoo records in a single call. " +
+      "Eliminates N serial odoo_entity_summary calls after odoo_nl_search returns a list. " +
+      "Pass 'entities': an array of {model, id} objects (same model aliases accepted as in odoo_entity_summary). " +
+      "Optional 'fields' array adds extra Odoo field names to every record. " +
+      "Returns 'results': one entry per input — ok=true with full entity_summary data, or ok=false with error detail. " +
+      "Typical workflow: odoo_nl_search → odoo_batch_entity_summary with all returned ids → inspect all at once.",
+    inputSchema: {
+      type: "object",
+      required: ["entities"],
+      properties: {
+        entities: {
+          type: "array",
+          description:
+            "List of records to inspect. Each item must have 'model' (Odoo model name or alias) and 'id' (integer). Max 20 items.",
+          items: {
+            type: "object",
+            required: ["model", "id"],
+            properties: {
+              model: {
+                type: "string",
+                description:
+                  "Odoo model name (e.g. 'sale.order') or alias ('invoice', 'opportunity', 'delivery', 'customer', 'product', 'employee').",
+              },
+              id: {
+                type: "integer",
+                description: "Integer record ID.",
+              },
+            },
+          },
+          maxItems: 20,
+        },
+        fields: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Extra Odoo field names to include in every record (in addition to the default key fields).",
+        },
+      },
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -571,6 +614,9 @@ async function callTool(name, args) {
     case "odoo_entity_timeline":
       return callOdoo("/agentic/v1/entity_timeline", args);
 
+    case "odoo_batch_entity_summary":
+      return callOdoo("/agentic/v1/batch_entity_summary", args);
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -602,7 +648,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.26.0",
+        version: "19.0.1.27.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
