@@ -182,6 +182,25 @@ ALLOWED_OPERATIONS = [
         "notes": "Bulk version of entity_summary. Pass 'entities': list of {model, id} objects (up to 20). Optional 'fields' list adds extra fields to every record. Returns results array with one entry per input; each entry is either a full entity_summary (ok=true) or an error object (ok=false). Eliminates the need for N serial entity_summary calls after nl_search returns multiple records.",
     },
     {
+        "name": "context_primer",
+        "endpoint": "/agentic/v1/context_primer",
+        "method": "GET|POST",
+        "risk": "low",
+        "effect": "return_full_session_primer_combining_context_digest_and_top_approval_details",
+        "executes": False,
+        "notes": (
+            "Ultra-fast session handshake in one call. "
+            "Combines agent_context (capabilities + snapshot + events), "
+            "agent_digest (alerts + recommendations + narrative headline), and "
+            "top pending approvals with their full operations plus entity summaries "
+            "for the records those operations target. "
+            "Replaces 5+ sequential calls at session start. "
+            "Optional params: 'since' (ISO-8601 event cursor), "
+            "'period' (today/week/month for digest), "
+            "'max_approvals' (default 3, max 5)."
+        ),
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -265,6 +284,7 @@ READ_ONLY_OPERATIONS = {
     "entity_summary",
     "entity_timeline",
     "batch_entity_summary",
+    "context_primer",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -307,6 +327,7 @@ READ_PLAN_OPERATION_NAMES = {
     "entity_summary",
     "entity_timeline",
     "batch_entity_summary",
+    "context_primer",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -2179,6 +2200,308 @@ class AgenticHeadlessController(http.Controller):
             "ok_count": ok_count,
             "error_count": error_count,
             "results": results,
+        })
+
+    @http.route(
+        "/agentic/v1/context_primer",
+        type="http",
+        auth="public",
+        methods=["GET", "POST"],
+        csrf=False,
+        cors="*",
+    )
+    def context_primer(self, **_kwargs):
+        """Ultra-fast session handshake: agent_context + agent_digest + top pending approvals.
+
+        Combines in a single call:
+        - Capabilities summary, business snapshot (counts + trend), and recent events
+          (same as agent_context; accepts optional ``since`` cursor for incremental refresh).
+        - Ranked alerts, recommendations, and a narrative headline/briefing
+          (same as agent_digest; accepts optional ``period`` param).
+        - Top pending approvals with their full normalized operations so the agent can
+          immediately reason about what awaits human review.
+        - Entity summaries for records targeted by write operations in those approvals
+          so the agent knows the current state of the records it is about to change.
+
+        Optional POST body params:
+        - ``since``: ISO-8601 cursor — only events after this timestamp are returned.
+        - ``period``: "today" | "week" | "month" — digest alert window (default "today").
+        - ``max_approvals``: integer 1–5 — how many top pending approvals to deep-dive (default 3).
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("search_read")
+        if profile_error:
+            return profile_error
+
+        payload = read_json()
+
+        # ── Parameters ──────────────────────────────────────────────────────────
+        since_raw = payload.get("since") or _kwargs.get("since")
+        since_explicit = False
+        if since_raw and isinstance(since_raw, str):
+            try:
+                since_dt = odoo_fields.Datetime.from_string(
+                    since_raw.replace("T", " ").split("+")[0][:19]
+                )
+                since_explicit = True
+            except Exception:
+                since_dt = None
+        else:
+            since_dt = None
+        if since_dt is None:
+            since_dt = odoo_fields.Datetime.now() - timedelta(days=3)
+        now_dt = odoo_fields.Datetime.now()
+        as_of = odoo_fields.Datetime.to_string(now_dt)
+
+        period = (payload.get("period") or _kwargs.get("period") or "today").lower()
+        period_days = {"today": 1, "week": 7, "month": 30}.get(period, 1)
+
+        try:
+            max_approvals = max(1, min(5, int(payload.get("max_approvals") or 3)))
+        except (TypeError, ValueError):
+            max_approvals = 3
+
+        # ── Capabilities summary ─────────────────────────────────────────────────
+        modules = installed_modules()
+        profile_name, _, _ = resolve_active_profile()
+        capabilities = {
+            "api_version": _addon_version(),
+            "installed_module_count": len(modules),
+            "operation_count": len(ALLOWED_OPERATIONS),
+            "active_profile": profile_name,
+        }
+
+        # ── Business snapshot (counts only, no sample records) ───────────────────
+        surface = [model_snapshot(model, domain, [], 0) for model, domain, _fields in ERP_MODEL_CATALOG]
+        available = [item for item in surface if item["available"]]
+        trend = business_snapshot_trend(surface)
+        snapshot = {
+            "company": company_snapshot(),
+            "available_domain_count": len(available),
+            "total_domain_count": len(surface),
+            "record_counts": {item["domain"]: item["count"] for item in available},
+            "trend_changes": len(trend.get("changes") or []),
+            "net_count_delta": sum(c.get("delta", 0) for c in (trend.get("changes") or [])),
+        }
+
+        # ── Events headline (since cursor or last 3 days, up to 10) ─────────────
+        event_results = [
+            normalized_model_events(m, d, f, since_dt, 10)
+            for m, d, f in BUSINESS_EVENT_MODEL_CATALOG
+        ]
+        all_events = sorted(
+            [e for r in event_results for e in r["events"]],
+            key=lambda e: e["occurred_at"] or "",
+            reverse=True,
+        )[:10]
+        events = {
+            "since": odoo_fields.Datetime.to_string(since_dt),
+            "since_explicit": since_explicit,
+            "count": len(all_events),
+            "events": [
+                {
+                    "domain": e.get("domain"),
+                    "event_type": e.get("event_type"),
+                    "actor": e.get("actor"),
+                    "occurred_at": e.get("occurred_at"),
+                    "summary": e.get("summary"),
+                }
+                for e in all_events
+            ],
+        }
+
+        # ── Digest: cockpit metrics → alerts → recommendations → narrative ───────
+        currency = company_currency_name()
+        cockpit_limit = 50
+        revenue = cockpit_revenue(cockpit_limit, currency)
+        pipeline = cockpit_pipeline(cockpit_limit, currency)
+        cash = cockpit_cash(cockpit_limit, currency)
+        inventory = cockpit_inventory_risk(cockpit_limit)
+        delivery = cockpit_delivery_risk(cockpit_limit)
+        approvals_cockpit = cockpit_approvals(cockpit_limit)
+
+        metrics = {
+            "currency": currency,
+            "confirmed_revenue_count": revenue.get("confirmed_count") if revenue.get("available") else None,
+            "confirmed_revenue_total": revenue.get("confirmed_total") if revenue.get("available") else None,
+            "pipeline_open_count": pipeline.get("open_count") if pipeline.get("available") else None,
+            "pipeline_weighted_total": pipeline.get("weighted_total") if pipeline.get("available") else None,
+            "open_receivables_count": cash.get("open_receivables_count") if cash.get("available") else None,
+            "open_payables_count": cash.get("open_payables_count") if cash.get("available") else None,
+            "negative_stock_count": inventory.get("negative_stock_count") if inventory.get("available") else None,
+            "overdue_delivery_count": delivery.get("overdue_outgoing_count") if delivery.get("available") else None,
+            "pending_approval_count": approvals_cockpit.get("pending_count") if approvals_cockpit.get("available") else None,
+            "pending_high_risk_approval_count": approvals_cockpit.get("pending_high_risk_count") if approvals_cockpit.get("available") else None,
+        }
+
+        alerts = _digest_alerts(metrics, approvals_cockpit, delivery, inventory, cash, pipeline, revenue)
+        recommendations = _digest_recommendations(alerts, metrics)
+
+        critical_count = sum(1 for a in alerts if a["severity"] == "critical")
+        warning_count = sum(1 for a in alerts if a["severity"] == "warning")
+        headline_parts = []
+        if critical_count:
+            headline_parts.append(f"{critical_count} critical alert{'s' if critical_count > 1 else ''}")
+        if warning_count:
+            headline_parts.append(f"{warning_count} warning{'s' if warning_count > 1 else ''}")
+        if not headline_parts:
+            headline_parts.append("no urgent alerts")
+        rev_total = metrics.get("confirmed_revenue_total")
+        if rev_total is not None:
+            headline_parts.append(f"confirmed revenue {rev_total:,.0f} {currency}")
+        pip_total = metrics.get("pipeline_weighted_total")
+        if pip_total is not None:
+            headline_parts.append(f"pipeline {pip_total:,.0f} {currency} weighted")
+        headline = "Business digest — " + "; ".join(headline_parts) + "."
+        briefing_lines = [f"As of {as_of} (period: {period}):"]
+        briefing_lines += [
+            f"  [{a['severity'].upper()}] {a['title']}: {a['detail']}" for a in alerts
+        ]
+        if not alerts:
+            briefing_lines.append("  No alerts detected. Business operations appear nominal.")
+        if recommendations:
+            briefing_lines.append("Recommended actions:")
+            briefing_lines += [f"  {i+1}. {r['action']}" for i, r in enumerate(recommendations)]
+        briefing = "\n".join(briefing_lines)
+
+        # ── Top pending approvals (with full plan/operations) ────────────────────
+        top_approvals = []
+        approval_entities = []
+        if model_exists("agentic.approval.request") and table_exists("agentic_approval_request"):
+            approval_model = request.env["agentic.approval.request"].sudo()
+            # Fetch highest-risk pending approvals first, then oldest-first within same risk
+            pending_records = approval_model.search(
+                [("status", "=", "pending")],
+                order="risk desc, create_date asc",
+                limit=max_approvals,
+            )
+            for rec in pending_records:
+                top_approvals.append(serialize_approval_request(rec, include_plan=True))
+                # Extract (model, id) pairs from write operations so we can inspect targets
+                ops = parse_logged_json(rec.normalized_operations_json) or []
+                for op in ops:
+                    if not isinstance(op, dict):
+                        continue
+                    if op.get("operation") != "write":
+                        continue
+                    model_name = op.get("model", "")
+                    ids = op.get("ids") or []
+                    for record_id in (ids if isinstance(ids, list) else [ids]):
+                        try:
+                            approval_entities.append({"model": model_name, "id": int(record_id)})
+                        except (TypeError, ValueError):
+                            pass
+
+        # ── Entity summaries for approval-targeted records (deduped, up to 10) ──
+        seen_keys = set()
+        deduped = []
+        for ent in approval_entities:
+            key = (ent["model"], ent["id"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                deduped.append(ent)
+        deduped = deduped[:10]
+
+        entity_results = []
+        for ent in deduped:
+            ent_model = ent["model"]
+            ent_id = ent["id"]
+            if not model_exists(ent_model):
+                entity_results.append({
+                    "ok": False,
+                    "model": ent_model,
+                    "id": ent_id,
+                    "error": "model_not_found",
+                })
+                continue
+            try:
+                ent_model_obj = request.env[ent_model].sudo()
+                avail_fields = ent_model_obj.fields_get(attributes=["type", "string"])
+            except Exception as exc:
+                entity_results.append({
+                    "ok": False,
+                    "model": ent_model,
+                    "id": ent_id,
+                    "error": str(exc),
+                })
+                continue
+            config = ENTITY_SUMMARY_CONFIG.get(ent_model, {})
+            key_fields = list(config.get("key_fields", ["name"]))
+            fields_to_fetch = []
+            for f in key_fields:
+                if f in avail_fields and f not in fields_to_fetch:
+                    fields_to_fetch.append(f)
+            for auto in ("id", "write_date", "create_date"):
+                if auto in avail_fields and auto not in fields_to_fetch:
+                    fields_to_fetch.append(auto)
+            try:
+                recs = ent_model_obj.search_read([("id", "=", ent_id)], fields=fields_to_fetch, limit=1)
+            except Exception as exc:
+                entity_results.append({
+                    "ok": False,
+                    "model": ent_model,
+                    "id": ent_id,
+                    "error": str(exc),
+                })
+                continue
+            if not recs:
+                entity_results.append({
+                    "ok": False,
+                    "model": ent_model,
+                    "id": ent_id,
+                    "error": "not_found",
+                })
+                continue
+            relations = []
+            for rel in config.get("relations", []):
+                rel_model = rel["model"]
+                if not model_exists(rel_model):
+                    continue
+                try:
+                    domain = [(rel["field"], "=", ent_id)] + list(rel.get("extra_domain") or [])
+                    count = request.env[rel_model].sudo().search_count(domain)
+                    relations.append({"model": rel_model, "label": rel["label"], "count": count})
+                except Exception:
+                    pass
+            entity_results.append({
+                "ok": True,
+                "model": ent_model,
+                "id": ent_id,
+                "entity_label": config.get("label", ent_model),
+                "record": jsonable(recs[0]),
+                "relations": relations,
+                "action_hints": config.get("action_hints", []),
+            })
+
+        return json_response({
+            "ok": True,
+            "database": getattr(request.env.cr, "dbname", None),
+            "as_of": as_of,
+            "next_since": as_of,
+            "period": period,
+            "capabilities": capabilities,
+            "snapshot": snapshot,
+            "events": events,
+            "headline": headline,
+            "briefing": briefing,
+            "alerts": alerts,
+            "recommendations": recommendations,
+            "top_approvals": top_approvals,
+            "top_approval_entities": entity_results,
+            "agent_hint": (
+                "One-shot session primer — replaces agent_context + agent_digest + "
+                "approval_requests + batch_entity_summary in a single call. "
+                "Read 'headline' for the business situation, 'alerts' for ranked issues, "
+                "'recommendations' for suggested next steps. "
+                "'top_approvals' lists pending approval requests with their full operation plans; "
+                "route the high-risk ones to a human operator before calling execute_plan. "
+                "'top_approval_entities' gives the current Odoo state of records targeted by "
+                "those write operations — confirm they still match the plan before approving. "
+                "Pass 'since': <next_since> on the next call for incremental event updates."
+            ),
         })
 
     @http.route(

@@ -445,6 +445,39 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "odoo_context_primer",
+    description:
+      "Ultra-fast session handshake in one call. " +
+      "Combines agent_context (capabilities + snapshot + events), " +
+      "agent_digest (ranked alerts + recommendations + narrative headline/briefing), " +
+      "and the top pending approvals with their full operation plans plus entity summaries " +
+      "for the Odoo records those write operations target. " +
+      "Replaces 5+ sequential calls at session start. " +
+      "Use this as the first call in every new agent session to prime context before taking action.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        since: {
+          type: "string",
+          description:
+            "ISO-8601 timestamp cursor. Only events after this time are returned. " +
+            "Pass next_since from the previous response for incremental refreshes.",
+        },
+        period: {
+          type: "string",
+          enum: ["today", "week", "month"],
+          description: "Time window for digest alerts (default: today).",
+        },
+        max_approvals: {
+          type: "integer",
+          description:
+            "How many top pending approvals to deep-dive, including their operations and entity summaries (default 3, max 5).",
+        },
+      },
+      required: [],
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -617,6 +650,14 @@ async function callTool(name, args) {
     case "odoo_batch_entity_summary":
       return callOdoo("/agentic/v1/batch_entity_summary", args);
 
+    case "odoo_context_primer": {
+      const body = {};
+      if (args.since) body.since = args.since;
+      if (args.period) body.period = args.period;
+      if (args.max_approvals !== undefined) body.max_approvals = args.max_approvals;
+      return callOdoo("/agentic/v1/context_primer", body);
+    }
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -648,7 +689,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.27.0",
+        version: "19.0.1.28.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
