@@ -201,6 +201,22 @@ ALLOWED_OPERATIONS = [
         ),
     },
     {
+        "name": "watchlist",
+        "endpoint": "/agentic/v1/watchlist",
+        "method": "POST",
+        "risk": "low",
+        "effect": "subscribe_or_check_record_change_notifications",
+        "executes": False,
+        "notes": (
+            "Agent watchlist for persistent record-change subscriptions. "
+            "Actions: 'subscribe' (model+id, optional label/fields), "
+            "'unsubscribe' (watch_id), 'list' (all active watches), "
+            "'check' (poll all active watches for write_date changes since last check; "
+            "updates last_checked_at and returns hits). "
+            "Low risk — writes only to agentic.watchlist, not to business records."
+        ),
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -285,6 +301,8 @@ READ_ONLY_OPERATIONS = {
     "entity_timeline",
     "batch_entity_summary",
     "context_primer",
+    # watchlist writes only to agentic.watchlist (agent-internal), not business records
+    "watchlist",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -328,6 +346,7 @@ READ_PLAN_OPERATION_NAMES = {
     "entity_timeline",
     "batch_entity_summary",
     "context_primer",
+    "watchlist",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -2502,6 +2521,260 @@ class AgenticHeadlessController(http.Controller):
                 "those write operations — confirm they still match the plan before approving. "
                 "Pass 'since': <next_since> on the next call for incremental event updates."
             ),
+        })
+
+    @http.route(
+        "/agentic/v1/watchlist",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def watchlist(self, **_kwargs):
+        """Persistent record-change subscriptions for agent loops.
+
+        POST body — ``action`` (required) selects the operation:
+
+        ``subscribe``:
+            - ``model`` (required): Odoo model name or entity alias.
+            - ``id`` (required): integer record ID to watch.
+            - ``label`` (optional): human label for this watch.
+            - ``fields`` (optional): list of field names to fetch on hit.
+            Returns ``watch_id`` for use with ``unsubscribe``.
+
+        ``unsubscribe``:
+            - ``watch_id`` (required): integer ID returned by ``subscribe``.
+            Sets the subscription to expired.
+
+        ``list``:
+            Returns all active watchlist subscriptions with metadata.
+
+        ``check``:
+            - ``since`` (optional): ISO-8601 timestamp override (default: each watch's
+              ``last_checked_at``, or the watch ``create_date`` if never checked).
+            Reads ``write_date`` for every active watched record. If
+            ``write_date > last_checked_at`` the record is a *hit*. Updates
+            ``last_checked_at`` to now for each watch that was readable, and
+            increments ``triggered_count`` for hits. Returns ``hits`` (changed)
+            and ``unchanged`` counts.
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("search_read")
+        if profile_error:
+            return profile_error
+
+        payload = read_json()
+        if not isinstance(payload, dict):
+            return json_error("invalid_body", "POST body must be a JSON object.", 400)
+
+        action = (payload.get("action") or "").strip().lower()
+        if action not in ("subscribe", "unsubscribe", "list", "check"):
+            return json_error(
+                "invalid_action",
+                "Provide 'action': subscribe | unsubscribe | list | check.",
+                400,
+            )
+
+        if not model_exists("agentic.watchlist") or not table_exists("agentic_watchlist"):
+            return json_error(
+                "watchlist_unavailable",
+                "agentic.watchlist model not found. Run module upgrade.",
+                503,
+            )
+
+        WL = request.env["agentic.watchlist"].sudo()
+        now_str = odoo_fields.Datetime.to_string(odoo_fields.Datetime.now())
+
+        # ── subscribe ─────────────────────────────────────────────────────────
+        if action == "subscribe":
+            raw_model = required_string(payload, "model")
+            if not raw_model:
+                return json_error("model_required", "Provide 'model' (Odoo model name or alias).", 400)
+            model_name = ENTITY_SUMMARY_ALIASES.get(raw_model.lower().strip(), raw_model.strip())
+
+            raw_id = payload.get("id")
+            try:
+                record_id = int(raw_id)
+            except (TypeError, ValueError):
+                return json_error("id_required", "Provide an integer 'id' for the record to watch.", 400)
+
+            label = payload.get("label") or f"Watch {model_name}#{record_id}"
+            raw_fields = payload.get("fields")
+            watched_fields_str = ""
+            if isinstance(raw_fields, list):
+                watched_fields_str = ",".join(str(f).strip() for f in raw_fields if f)
+            elif isinstance(raw_fields, str):
+                watched_fields_str = raw_fields.strip()
+
+            watch = WL.create({
+                "name": label,
+                "watched_model": model_name,
+                "watched_id": record_id,
+                "watched_fields": watched_fields_str or False,
+                "state": "active",
+                "last_checked_at": False,
+                "triggered_count": 0,
+            })
+            return json_response({
+                "ok": True,
+                "action": "subscribe",
+                "watch_id": watch.id,
+                "label": label,
+                "watched_model": model_name,
+                "watched_id": record_id,
+                "watched_fields": watched_fields_str or None,
+            })
+
+        # ── unsubscribe ───────────────────────────────────────────────────────
+        if action == "unsubscribe":
+            raw_wid = payload.get("watch_id")
+            try:
+                watch_id = int(raw_wid)
+            except (TypeError, ValueError):
+                return json_error("watch_id_required", "Provide an integer 'watch_id'.", 400)
+            watch = WL.browse(watch_id)
+            if not watch.exists():
+                return json_error("not_found", f"No watchlist entry with id={watch_id}.", 404)
+            watch.write({"state": "expired"})
+            return json_response({
+                "ok": True,
+                "action": "unsubscribe",
+                "watch_id": watch_id,
+                "label": watch.name,
+            })
+
+        # ── list ──────────────────────────────────────────────────────────────
+        if action == "list":
+            active = WL.search([("state", "=", "active")], order="id asc")
+            watches = []
+            for w in active:
+                watches.append({
+                    "watch_id": w.id,
+                    "label": w.name,
+                    "watched_model": w.watched_model,
+                    "watched_id": w.watched_id,
+                    "watched_fields": w.watched_fields or None,
+                    "last_checked_at": str(w.last_checked_at) if w.last_checked_at else None,
+                    "triggered_count": w.triggered_count,
+                    "created_at": str(w.create_date) if w.create_date else None,
+                })
+            return json_response({
+                "ok": True,
+                "action": "list",
+                "count": len(watches),
+                "watches": watches,
+            })
+
+        # ── check ─────────────────────────────────────────────────────────────
+        # action == "check"
+        global_since = None
+        raw_since = payload.get("since")
+        if raw_since:
+            try:
+                import datetime as _dt
+                global_since = _dt.datetime.fromisoformat(
+                    str(raw_since).replace("Z", "+00:00")
+                ).replace(tzinfo=None)
+            except ValueError:
+                return json_error("invalid_since", "Provide 'since' as an ISO-8601 timestamp.", 400)
+
+        active = WL.search([("state", "=", "active")], order="id asc")
+        hits = []
+        unchanged = 0
+        errors = []
+
+        for w in active:
+            # Determine the cutoff for this watch
+            if global_since is not None:
+                cutoff = global_since
+            elif w.last_checked_at:
+                cutoff = w.last_checked_at
+            else:
+                cutoff = w.create_date  # first check: anything newer than subscription
+
+            # Try to read the watched record
+            try:
+                if not model_exists(w.watched_model):
+                    errors.append({
+                        "watch_id": w.id,
+                        "error": f"model {w.watched_model!r} not available",
+                    })
+                    continue
+
+                extra_fields = []
+                if w.watched_fields:
+                    extra_fields = [f.strip() for f in w.watched_fields.split(",") if f.strip()]
+
+                read_fields = list({"id", "write_date", "display_name"} | set(extra_fields))
+                try:
+                    recs = request.env[w.watched_model].sudo().search_read(
+                        [("id", "=", w.watched_id)], fields=read_fields, limit=1
+                    )
+                except Exception:
+                    recs = []
+
+                if not recs:
+                    errors.append({
+                        "watch_id": w.id,
+                        "error": f"{w.watched_model}#{w.watched_id} not found or inaccessible",
+                    })
+                    continue
+
+                rec = recs[0]
+                write_date = rec.get("write_date")
+                changed = False
+                if write_date and cutoff:
+                    # write_date may be a datetime object or string from Odoo ORM
+                    if hasattr(write_date, "replace"):
+                        wd = write_date
+                    else:
+                        import datetime as _dt2
+                        try:
+                            wd = _dt2.datetime.fromisoformat(str(write_date).replace("Z", "+00:00")).replace(tzinfo=None)
+                        except ValueError:
+                            wd = None
+                    if wd and wd > cutoff:
+                        changed = True
+                elif write_date and not cutoff:
+                    # Never checked before — treat any write as a hit
+                    changed = True
+
+                # Update last_checked_at unconditionally; bump triggered_count on hit
+                update_vals = {"last_checked_at": now_str}
+                if changed:
+                    update_vals["triggered_count"] = w.triggered_count + 1
+                w.write(update_vals)
+
+                if changed:
+                    hit_entry = {
+                        "watch_id": w.id,
+                        "label": w.name,
+                        "watched_model": w.watched_model,
+                        "watched_id": w.watched_id,
+                        "write_date": str(write_date) if write_date else None,
+                        "cutoff": str(cutoff) if cutoff else None,
+                        "record": {k: jsonable(v) for k, v in rec.items()},
+                    }
+                    hits.append(hit_entry)
+                else:
+                    unchanged += 1
+
+            except Exception as exc:
+                errors.append({"watch_id": w.id, "error": str(exc)})
+
+        return json_response({
+            "ok": True,
+            "action": "check",
+            "checked_at": now_str,
+            "hit_count": len(hits),
+            "unchanged_count": unchanged,
+            "error_count": len(errors),
+            "hits": hits,
+            "errors": errors,
         })
 
     @http.route(

@@ -446,6 +446,54 @@ const TOOLS = [
     },
   },
   {
+    name: "odoo_watchlist",
+    description:
+      "Persistent record-change subscriptions for agent loops. " +
+      "Subscribe to specific Odoo records and get notified when they change. " +
+      "Actions: 'subscribe' (model+id, optional label/fields list), " +
+      "'unsubscribe' (watch_id), 'list' (all active watches), " +
+      "'check' (poll all active watches for write_date changes since last check; returns hits). " +
+      "Use check at the start of each agent loop turn to detect changes without N sequential entity_summary calls.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["subscribe", "unsubscribe", "list", "check"],
+          description: "Operation to perform.",
+        },
+        model: {
+          type: "string",
+          description:
+            "Odoo model name or alias (e.g. 'sale.order', 'invoice'). Required for subscribe.",
+        },
+        id: {
+          type: "integer",
+          description: "Record ID to watch. Required for subscribe.",
+        },
+        label: {
+          type: "string",
+          description: "Human-readable label for this watch (optional for subscribe).",
+        },
+        fields: {
+          type: "array",
+          items: { type: "string" },
+          description: "Extra field names to return in check hits (optional for subscribe).",
+        },
+        watch_id: {
+          type: "integer",
+          description: "Watch ID returned by subscribe. Required for unsubscribe.",
+        },
+        since: {
+          type: "string",
+          description:
+            "ISO-8601 timestamp override for check. Overrides per-watch last_checked_at for all watches in this call.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
     name: "odoo_context_primer",
     description:
       "Ultra-fast session handshake in one call. " +
@@ -650,6 +698,9 @@ async function callTool(name, args) {
     case "odoo_batch_entity_summary":
       return callOdoo("/agentic/v1/batch_entity_summary", args);
 
+    case "odoo_watchlist":
+      return callOdoo("/agentic/v1/watchlist", args);
+
     case "odoo_context_primer": {
       const body = {};
       if (args.since) body.since = args.since;
@@ -689,7 +740,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.28.0",
+        version: "19.0.1.29.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

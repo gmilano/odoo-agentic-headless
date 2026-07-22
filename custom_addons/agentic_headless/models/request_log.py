@@ -185,3 +185,24 @@ def _render_rollback_checklist(execution_result_json):
 
     parts += ["</ul>", "</div>"]
     return "".join(parts)
+
+
+class AgenticWatchlist(models.Model):
+    _name = "agentic.watchlist"
+    _description = "Agentic Headless Watchlist Subscription"
+    _order = "create_date desc, id desc"
+
+    name = fields.Char(required=True, default="Watch")
+    watched_model = fields.Char(required=True, index=True)
+    watched_id = fields.Integer(required=True, index=True)
+    watched_fields = fields.Char(help="Comma-separated field names to include on hit (optional)")
+    state = fields.Selection(
+        [("active", "Active"), ("expired", "Expired")],
+        required=True,
+        default="active",
+        index=True,
+    )
+    last_checked_at = fields.Datetime(
+        help="Timestamp of the last check call; null = never checked"
+    )
+    triggered_count = fields.Integer(default=0, help="How many times a change was detected")
