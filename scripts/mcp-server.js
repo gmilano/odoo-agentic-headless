@@ -526,6 +526,38 @@ const TOOLS = [
       required: [],
     },
   },
+  {
+    name: "odoo_diff_summary",
+    description:
+      "Compare two historical business_snapshot calls and get a structured narrative diff. " +
+      "Defaults to comparing the two most recent successful business_snapshot calls, so it works " +
+      "with no arguments once business_snapshot has been called at least twice. " +
+      "Returns which ERP domain record counts changed (with from/to counts and delta), net count " +
+      "delta, installed-module additions/removals, and a one-paragraph narrative summary. " +
+      "Use to answer 'what changed in the business since last time I checked' without re-deriving " +
+      "the diff yourself from two raw snapshots.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to_id: {
+          type: "integer",
+          description:
+            "agentic.request.log id of the newer business_snapshot call to compare to (default: the most recent one).",
+        },
+        from_id: {
+          type: "integer",
+          description:
+            "agentic.request.log id of the older business_snapshot call to compare from (default: the second most recent one).",
+        },
+        from_days_ago: {
+          type: "integer",
+          description:
+            "Instead of from_id, pick the snapshot closest to (now - N days) as the comparison baseline.",
+        },
+      },
+      required: [],
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -709,6 +741,14 @@ async function callTool(name, args) {
       return callOdoo("/agentic/v1/context_primer", body);
     }
 
+    case "odoo_diff_summary": {
+      const body = {};
+      if (args.to_id !== undefined) body.to_id = args.to_id;
+      if (args.from_id !== undefined) body.from_id = args.from_id;
+      if (args.from_days_ago !== undefined) body.from_days_ago = args.from_days_ago;
+      return callOdoo("/agentic/v1/diff_summary", body);
+    }
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -740,7 +780,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.29.0",
+        version: "19.0.1.30.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

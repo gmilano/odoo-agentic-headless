@@ -217,6 +217,22 @@ ALLOWED_OPERATIONS = [
         ),
     },
     {
+        "name": "diff_summary",
+        "endpoint": "/agentic/v1/diff_summary",
+        "method": "GET|POST",
+        "risk": "low",
+        "effect": "compare_two_historical_business_snapshots_and_return_structured_narrative_diff",
+        "executes": False,
+        "notes": (
+            "Compares two recorded business_snapshot audit logs and returns which ERP domain "
+            "counts changed, net delta, module install/removal diff, and a narrative summary. "
+            "Defaults to the two most recent successful snapshots. Optional params: "
+            "'to_id' (agentic.request.log id, default latest), 'from_id' (default second-latest), "
+            "'from_days_ago' (pick the closest snapshot at/before now-N days instead of from_id). "
+            "Requires at least two recorded business_snapshot calls to compare."
+        ),
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -303,6 +319,7 @@ READ_ONLY_OPERATIONS = {
     "context_primer",
     # watchlist writes only to agentic.watchlist (agent-internal), not business records
     "watchlist",
+    "diff_summary",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -347,6 +364,7 @@ READ_PLAN_OPERATION_NAMES = {
     "batch_entity_summary",
     "context_primer",
     "watchlist",
+    "diff_summary",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -852,6 +870,102 @@ class AgenticHeadlessController(http.Controller):
             "count": len(events),
             "events": events,
             "insights": business_event_insights(events, model_results),
+        })
+
+    @http.route(
+        "/agentic/v1/diff_summary",
+        type="http",
+        auth="public",
+        methods=["GET", "POST"],
+        csrf=False,
+        cors="*",
+    )
+    def diff_summary(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        if not model_exists("agentic.request.log") or not table_exists("agentic_request_log"):
+            return json_error(
+                "audit_log_unavailable",
+                "The agentic.request.log model is not installed yet, so no snapshot history exists to diff.",
+                503,
+            )
+
+        payload = read_json()
+        from_id = optional_int(payload.get("from_id"))
+        to_id = optional_int(payload.get("to_id"))
+        from_days_ago = optional_int(payload.get("from_days_ago"))
+
+        logs = list_successful_business_snapshot_logs(limit=200)
+        if not logs:
+            return json_error(
+                "no_snapshot_history",
+                "No successful business_snapshot calls have been recorded yet. "
+                "Call business_snapshot at least twice to build diff history.",
+                404,
+            )
+
+        by_id = {item["id"]: item for item in logs}
+
+        if to_id:
+            to_entry = by_id.get(to_id)
+            if not to_entry:
+                return json_error("to_id_not_found", f"No successful business_snapshot log found with id {to_id}.", 404)
+        else:
+            to_entry = logs[0]
+
+        if from_id:
+            from_entry = by_id.get(from_id)
+            if not from_entry:
+                return json_error("from_id_not_found", f"No successful business_snapshot log found with id {from_id}.", 404)
+        elif from_days_ago is not None:
+            target_time = odoo_fields.Datetime.now() - timedelta(days=max(0, from_days_ago))
+            candidates = [
+                item for item in logs
+                if item["id"] != to_entry["id"] and item["create_date"] <= target_time
+            ]
+            from_entry = candidates[0] if candidates else logs[-1]
+        else:
+            remaining = [item for item in logs if item["id"] != to_entry["id"]]
+            if not remaining:
+                return json_error(
+                    "insufficient_snapshot_history",
+                    "Only one successful business_snapshot exists. Call business_snapshot again later to build diff history.",
+                    409,
+                )
+            from_entry = remaining[0]
+
+        if from_entry["id"] == to_entry["id"]:
+            return json_error("identical_snapshots", "from_id and to_id resolve to the same business_snapshot log.", 400)
+
+        from_payload = from_entry["payload"]
+        to_payload = to_entry["payload"]
+        from_surface = from_payload.get("erp_surface") or []
+        to_surface = to_payload.get("erp_surface") or []
+
+        changes, net_delta = diff_surfaces(from_surface, to_surface)
+        module_diff = diff_modules(
+            (from_payload.get("installed_modules") or {}).get("names") or [],
+            (to_payload.get("installed_modules") or {}).get("names") or [],
+        )
+
+        return json_response({
+            "ok": True,
+            "compared": {
+                "from": {"request_log_id": from_entry["id"], "captured_at": from_entry["create_date"]},
+                "to": {"request_log_id": to_entry["id"], "captured_at": to_entry["create_date"]},
+            },
+            "changed_domain_count": len(changes),
+            "net_count_delta": net_delta,
+            "domain_changes": changes,
+            "module_changes": module_diff,
+            "caveats": [
+                "installed_modules diff is limited to the first 80 module names captured per snapshot.",
+            ],
+            "narrative": diff_summary_narrative(
+                changes, net_delta, module_diff, from_entry["create_date"], to_entry["create_date"]
+            ),
         })
 
     @http.route(
@@ -5953,8 +6067,17 @@ def business_snapshot_trend(surface):
 
 
 def previous_business_snapshot():
+    logs = list_successful_business_snapshot_logs(limit=20)
+    return logs[0] if logs else None
+
+
+def list_successful_business_snapshot_logs(limit=200):
+    """Return successful business_snapshot audit logs, newest first, as
+    [{"id", "create_date", "payload"}, ...]. Used both by the single-step
+    trend_memory block inside business_snapshot and by diff_summary, which
+    lets an agent compare any two historical snapshots."""
     if not model_exists("agentic.request.log") or not table_exists("agentic_request_log"):
-        return None
+        return []
 
     logs = request.env["agentic.request.log"].sudo().search(
         [
@@ -5964,20 +6087,94 @@ def previous_business_snapshot():
             ("status_code", "<", 300),
         ],
         order="create_date desc, id desc",
-        limit=20,
+        limit=limit,
     )
+    result = []
     for log in logs:
         try:
             payload = json.loads(log.response_json or "{}")
         except json.JSONDecodeError:
             continue
         if isinstance(payload, dict) and isinstance(payload.get("erp_surface"), list):
-            return {
+            result.append({
                 "id": log.id,
                 "create_date": log.create_date,
                 "payload": payload,
-            }
-    return None
+            })
+    return result
+
+
+def diff_surfaces(from_surface, to_surface):
+    """Generic erp_surface diff used by diff_summary. Distinct field names
+    (from_count/to_count) from business_snapshot_trend's previous_count/
+    current_count so the two endpoints' response shapes stay independent."""
+    from_by_model = {
+        item.get("model"): item
+        for item in from_surface
+        if isinstance(item, dict) and item.get("model")
+    }
+    changes = []
+    net_delta = 0
+    for item in to_surface:
+        if not isinstance(item, dict) or not item.get("model"):
+            continue
+        prior = from_by_model.get(item["model"], {})
+        from_count = int(prior.get("count") or 0)
+        to_count = int(item.get("count") or 0)
+        delta = to_count - from_count
+        net_delta += delta
+        availability_changed = bool(prior.get("available")) != bool(item.get("available"))
+        if delta or availability_changed:
+            changes.append({
+                "domain": item.get("domain"),
+                "model": item["model"],
+                "from_count": from_count,
+                "to_count": to_count,
+                "delta": delta,
+                "availability_changed": availability_changed,
+            })
+    return changes, net_delta
+
+
+def diff_modules(from_modules, to_modules):
+    from_set = set(from_modules or [])
+    to_set = set(to_modules or [])
+    return {
+        "added": sorted(to_set - from_set),
+        "removed": sorted(from_set - to_set),
+    }
+
+
+def diff_summary_narrative(changes, net_delta, module_diff, from_captured_at, to_captured_at):
+    if not changes and not module_diff["added"] and not module_diff["removed"]:
+        return (
+            f"No tracked ERP domain counts or installed modules changed between "
+            f"{from_captured_at} and {to_captured_at}."
+        )
+
+    parts = []
+    if changes:
+        direction = "increased" if net_delta > 0 else "decreased" if net_delta < 0 else "changed"
+        top_changes = sorted(changes, key=lambda item: abs(item["delta"]), reverse=True)[:3]
+        domains = ", ".join(f"{item['domain']} ({item['delta']:+d})" for item in top_changes)
+        parts.append(
+            f"Tracked ERP records {direction} by {net_delta:+d} overall between "
+            f"{from_captured_at} and {to_captured_at}. Largest domain changes: {domains}."
+        )
+    if module_diff["added"]:
+        parts.append(f"Modules newly seen installed: {', '.join(module_diff['added'][:5])}.")
+    if module_diff["removed"]:
+        parts.append(f"Modules no longer listed: {', '.join(module_diff['removed'][:5])}.")
+    return " ".join(parts)
+
+
+def optional_int(value):
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def trend_summary(changes, net_count_delta):
