@@ -558,6 +558,32 @@ const TOOLS = [
       required: [],
     },
   },
+  {
+    name: "odoo_saas_onboarding",
+    description:
+      "Map a free-text description of what a customer/business needs to a recommended set of " +
+      "Odoo modules (Sales, Purchasing, Inventory, Accounting, CRM, Projects, HR, Manufacturing). " +
+      "Cross-references against currently installed modules so the response separates gaps " +
+      "(recommended but not installed) from coverage already in place. Rule-based keyword " +
+      "matching, no side effects — does not install or change anything. Use this to turn a " +
+      "customer's stated needs ('we sell products and need to track inventory and invoice " +
+      "customers') into a concrete module checklist before onboarding.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        intent: {
+          type: "string",
+          description: "Free-text description of what the business needs to do with the ERP.",
+        },
+        goals: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of short goal phrases, combined with intent for matching.",
+        },
+      },
+      required: [],
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -749,6 +775,13 @@ async function callTool(name, args) {
       return callOdoo("/agentic/v1/diff_summary", body);
     }
 
+    case "odoo_saas_onboarding": {
+      const body = {};
+      if (args.intent !== undefined) body.intent = args.intent;
+      if (args.goals !== undefined) body.goals = args.goals;
+      return callOdoo("/agentic/v1/saas_onboarding", body);
+    }
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -780,7 +813,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.30.0",
+        version: "19.0.1.31.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

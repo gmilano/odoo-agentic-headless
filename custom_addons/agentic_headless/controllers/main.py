@@ -233,6 +233,22 @@ ALLOWED_OPERATIONS = [
         ),
     },
     {
+        "name": "saas_onboarding",
+        "endpoint": "/agentic/v1/saas_onboarding",
+        "method": "POST",
+        "risk": "low",
+        "effect": "recommend_odoo_module_configuration_from_natural_language_intent",
+        "executes": False,
+        "notes": (
+            "Maps a free-text description of what a customer/business needs ('intent') to a "
+            "recommended set of Odoo modules from a fixed catalog (Sales, Purchasing, Inventory, "
+            "Accounting, CRM, Projects, HR, Manufacturing), each with matched keywords and a "
+            "confidence score. Cross-references against currently installed modules to separate "
+            "recommendations already covered from gaps. Pure text matching, no LLM dependency, "
+            "no side effects — does not install or change anything."
+        ),
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -320,6 +336,7 @@ READ_ONLY_OPERATIONS = {
     # watchlist writes only to agentic.watchlist (agent-internal), not business records
     "watchlist",
     "diff_summary",
+    "saas_onboarding",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -365,6 +382,7 @@ READ_PLAN_OPERATION_NAMES = {
     "context_primer",
     "watchlist",
     "diff_summary",
+    "saas_onboarding",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -966,6 +984,61 @@ class AgenticHeadlessController(http.Controller):
             "narrative": diff_summary_narrative(
                 changes, net_delta, module_diff, from_entry["create_date"], to_entry["create_date"]
             ),
+        })
+
+    @http.route(
+        "/agentic/v1/saas_onboarding",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def saas_onboarding(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        payload = read_json()
+        intent = (payload.get("intent") or "").strip()
+        goals = payload.get("goals") or []
+        if isinstance(goals, str):
+            goals = [goals]
+        combined_text = " ".join([intent] + [str(item) for item in goals]).strip()
+
+        if not combined_text:
+            return json_error(
+                "missing_intent",
+                "Provide 'intent' (free text describing what the business needs) and/or 'goals' (a list of short phrases).",
+                400,
+            )
+
+        current_modules = set(installed_modules())
+        matches = match_saas_onboarding_intent(combined_text)
+
+        recommended = []
+        for match in matches:
+            entry = match["entry"]
+            recommended.append({
+                "domain": entry["domain"],
+                "module": entry["module"],
+                "label": entry["label"],
+                "already_installed": entry["module"] in current_modules,
+                "matched_keywords": match["matched_keywords"],
+                "score": match["score"],
+            })
+
+        already_installed = [item for item in recommended if item["already_installed"]]
+        gaps = [item for item in recommended if not item["already_installed"]]
+
+        return json_response({
+            "ok": True,
+            "intent": combined_text,
+            "recommended_modules": recommended,
+            "already_installed": already_installed,
+            "gaps": gaps,
+            "unmatched": not recommended,
+            "narrative": saas_onboarding_narrative(combined_text, recommended, already_installed, gaps),
         })
 
     @http.route(
@@ -6165,6 +6238,92 @@ def diff_summary_narrative(changes, net_delta, module_diff, from_captured_at, to
         parts.append(f"Modules newly seen installed: {', '.join(module_diff['added'][:5])}.")
     if module_diff["removed"]:
         parts.append(f"Modules no longer listed: {', '.join(module_diff['removed'][:5])}.")
+    return " ".join(parts)
+
+
+SAAS_ONBOARDING_CATALOG = [
+    {
+        "domain": "Sales",
+        "module": "sale_management",
+        "label": "Sales quotations and orders",
+        "keywords": ["sell", "sells", "selling", "sales", "quotation", "quote", "sales order", "sell products", "sell services"],
+    },
+    {
+        "domain": "Purchasing",
+        "module": "purchase",
+        "label": "Purchase orders and vendor management",
+        "keywords": ["purchase", "buy", "buying", "vendor", "supplier", "procurement", "purchase order"],
+    },
+    {
+        "domain": "Inventory",
+        "module": "stock",
+        "label": "Inventory and warehouse management",
+        "keywords": ["inventory", "stock", "warehouse", "delivery", "shipping", "fulfillment", "fulfil", "logistics"],
+    },
+    {
+        "domain": "Accounting",
+        "module": "account",
+        "label": "Invoicing and accounting",
+        "keywords": ["invoice", "invoicing", "accounting", "bookkeeping", "payment", "receivable", "payable", "billing"],
+    },
+    {
+        "domain": "CRM",
+        "module": "crm",
+        "label": "CRM pipeline and opportunities",
+        "keywords": ["lead", "leads", "opportunity", "opportunities", "crm", "pipeline", "prospect", "prospecting"],
+    },
+    {
+        "domain": "Projects",
+        "module": "project",
+        "label": "Project and task management",
+        "keywords": ["project", "projects", "task", "tasks", "milestone", "timesheet", "billable hours"],
+    },
+    {
+        "domain": "HR",
+        "module": "hr",
+        "label": "Employee and HR management",
+        "keywords": ["employee", "employees", "hr", "human resources", "payroll", "staff", "headcount", "onboarding employee"],
+    },
+    {
+        "domain": "Manufacturing",
+        "module": "mrp",
+        "label": "Manufacturing and production",
+        "keywords": ["manufacture", "manufacturing", "bill of materials", "bom", "production", "assembly", "work order"],
+    },
+]
+
+
+def match_saas_onboarding_intent(text):
+    lowered = text.lower()
+    matches = []
+    for entry in SAAS_ONBOARDING_CATALOG:
+        matched_keywords = [kw for kw in entry["keywords"] if kw in lowered]
+        if matched_keywords:
+            matches.append({
+                "entry": entry,
+                "matched_keywords": matched_keywords,
+                "score": len(matched_keywords),
+            })
+    matches.sort(key=lambda item: item["score"], reverse=True)
+    return matches
+
+
+def saas_onboarding_narrative(intent, recommended, already_installed, gaps):
+    if not recommended:
+        catalog_domains = ", ".join(entry["domain"] for entry in SAAS_ONBOARDING_CATALOG)
+        return (
+            f"No confident module matches for the given intent. Try mentioning concrete business "
+            f"activities (e.g. 'sell products', 'track inventory', 'invoice customers'). "
+            f"Recognized domains: {catalog_domains}."
+        )
+
+    parts = [f"Matched {len(recommended)} module domain(s) for the stated intent."]
+    if gaps:
+        gap_labels = ", ".join(item["label"] for item in gaps)
+        parts.append(f"Not yet installed: {gap_labels}.")
+    if already_installed:
+        installed_labels = ", ".join(item["label"] for item in already_installed)
+        parts.append(f"Already covered by installed modules: {installed_labels}.")
     return " ".join(parts)
 
 
