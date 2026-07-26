@@ -1031,14 +1031,24 @@ class AgenticHeadlessController(http.Controller):
         already_installed = [item for item in recommended if item["already_installed"]]
         gaps = [item for item in recommended if not item["already_installed"]]
 
+        gap_modules = [item["module"] for item in gaps]
+        install_order = compute_saas_onboarding_install_order(gap_modules)
+        gap_set = set(gap_modules)
+        for item in gaps:
+            deps = SAAS_ONBOARDING_DEPENDENCIES.get(item["module"], [])
+            item["depends_on"] = [dep for dep in deps if dep in gap_set]
+
         return json_response({
             "ok": True,
             "intent": combined_text,
             "recommended_modules": recommended,
             "already_installed": already_installed,
             "gaps": gaps,
+            "install_order": install_order,
             "unmatched": not recommended,
-            "narrative": saas_onboarding_narrative(combined_text, recommended, already_installed, gaps),
+            "narrative": saas_onboarding_narrative(
+                combined_text, recommended, already_installed, gaps, install_order
+            ),
         })
 
     @http.route(
@@ -6293,6 +6303,49 @@ SAAS_ONBOARDING_CATALOG = [
 ]
 
 
+SAAS_ONBOARDING_DEPENDENCIES = {
+    "sale_management": ["account"],
+    "purchase": ["account"],
+    "stock": [],
+    "account": [],
+    "crm": [],
+    "project": [],
+    "hr": [],
+    "mrp": ["stock", "purchase"],
+}
+
+
+def compute_saas_onboarding_install_order(gap_modules):
+    """Topologically sort gap modules by SAAS_ONBOARDING_DEPENDENCIES, considering
+    only prerequisite modules that are themselves gaps (already-installed modules
+    do not need to be reordered). Falls back to catalog order on any cycle
+    (shouldn't happen with the static dependency map above).
+    """
+    gap_set = set(gap_modules)
+    remaining = list(gap_modules)
+    ordered = []
+    visited = set()
+
+    def visit(module, stack):
+        if module in visited or module not in gap_set:
+            return
+        if module in stack:
+            # Cycle guard: skip re-entering, preserves original relative order.
+            return
+        stack.add(module)
+        for dep in SAAS_ONBOARDING_DEPENDENCIES.get(module, []):
+            visit(dep, stack)
+        stack.discard(module)
+        if module not in visited:
+            visited.add(module)
+            ordered.append(module)
+
+    for module in remaining:
+        visit(module, set())
+
+    return ordered
+
+
 def match_saas_onboarding_intent(text):
     lowered = text.lower()
     matches = []
@@ -6308,7 +6361,7 @@ def match_saas_onboarding_intent(text):
     return matches
 
 
-def saas_onboarding_narrative(intent, recommended, already_installed, gaps):
+def saas_onboarding_narrative(intent, recommended, already_installed, gaps, install_order=None):
     if not recommended:
         catalog_domains = ", ".join(entry["domain"] for entry in SAAS_ONBOARDING_CATALOG)
         return (
@@ -6321,6 +6374,8 @@ def saas_onboarding_narrative(intent, recommended, already_installed, gaps):
     if gaps:
         gap_labels = ", ".join(item["label"] for item in gaps)
         parts.append(f"Not yet installed: {gap_labels}.")
+        if install_order and len(install_order) > 1:
+            parts.append(f"Recommended install order: {' -> '.join(install_order)}.")
     if already_installed:
         installed_labels = ", ".join(item["label"] for item in already_installed)
         parts.append(f"Already covered by installed modules: {installed_labels}.")
