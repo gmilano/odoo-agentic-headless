@@ -1497,6 +1497,9 @@ class AgenticHeadlessController(http.Controller):
 
         template = select_action_plan_template(goal)
         unavailable_models = unavailable_required_models(template)
+        module_gap_check = (
+            saas_onboarding_gap_for_unavailable_models(unavailable_models) if unavailable_models else None
+        )
         classification = classify_operations_risk(template.get("operations") or [])
         risk = template.get("risk") or classification["risk"]
         approval_required = bool(template.get("approval_required") or risk in {"medium", "high"})
@@ -1518,6 +1521,7 @@ class AgenticHeadlessController(http.Controller):
                 "optional_inputs": template.get("optional_inputs") or [],
                 "candidate_values": candidate_values,
                 "unavailable_models": unavailable_models,
+                "module_gap_check": module_gap_check,
                 "operations": template["operations"],
                 "risk_classification": {
                     "risk": classification["risk"],
@@ -6313,6 +6317,64 @@ SAAS_ONBOARDING_DEPENDENCIES = {
     "hr": [],
     "mrp": ["stock", "purchase"],
 }
+
+
+MODEL_TO_SAAS_MODULE = {
+    "crm.lead": "crm",
+    "sale.order": "sale_management",
+    "account.move": "account",
+    "stock.picking": "stock",
+    "purchase.order": "purchase",
+    "project.task": "project",
+    "hr.employee": "hr",
+    "mrp.production": "mrp",
+}
+
+
+def saas_onboarding_gap_for_unavailable_models(unavailable_models):
+    """Map action_plan's unavailable_models onto the saas_onboarding module
+    catalog so a blocked plan tells the agent which module(s) to install and
+    in what order, instead of just naming the missing Odoo model.
+    """
+    required_modules = []
+    for model_name in unavailable_models:
+        module = MODEL_TO_SAAS_MODULE.get(model_name)
+        if module and module not in required_modules:
+            required_modules.append(module)
+
+    if not required_modules:
+        return None
+
+    current_modules = set(installed_modules())
+    gap_modules = [module for module in required_modules if module not in current_modules]
+    install_order = compute_saas_onboarding_install_order(gap_modules)
+    catalog_by_module = {entry["module"]: entry for entry in SAAS_ONBOARDING_CATALOG}
+
+    gaps = []
+    for module in install_order:
+        entry = catalog_by_module.get(module, {})
+        gaps.append({
+            "module": module,
+            "domain": entry.get("domain", module),
+            "label": entry.get("label", module),
+            "depends_on": [
+                dep for dep in SAAS_ONBOARDING_DEPENDENCIES.get(module, []) if dep in gap_modules
+            ],
+        })
+
+    narrative = (
+        f"Install {' -> '.join(install_order)} via /agentic/v1/saas_onboarding to unblock this plan."
+        if install_order
+        else "Required modules are installed but the model is still unavailable; check the Odoo module state directly."
+    )
+
+    return {
+        "unavailable_models": unavailable_models,
+        "required_modules": required_modules,
+        "gaps": gaps,
+        "install_order": install_order,
+        "narrative": narrative,
+    }
 
 
 def compute_saas_onboarding_install_order(gap_modules):
