@@ -588,6 +588,44 @@ ACTION_PLAN_TEMPLATES = [
             },
         ],
     },
+    {
+        "intent": "plan_manufacturing_order",
+        "title": "Plan a manufacturing/production order",
+        "keywords": ["manufacture", "manufacturing", "production order", "bill of materials", "bom", "build", "assemble", "mrp"],
+        "required_models": ["mrp.production"],
+        "required_inputs": ["product to manufacture", "quantity"],
+        "optional_inputs": ["bill of materials", "scheduled date", "work center"],
+        "operations": [
+            {
+                "operation": "search_read",
+                "endpoint": "/agentic/v1/search_read",
+                "model": "mrp.production",
+                "purpose": "Inspect existing manufacturing orders before proposing a new one.",
+                "payload_template": {
+                    "model": "mrp.production",
+                    "domain": [],
+                    "fields": ["name", "product_id", "state", "product_qty"],
+                    "limit": 20,
+                    "order": "date_start desc",
+                },
+            },
+            {
+                "operation": "create",
+                "endpoint": "/agentic/v1/create",
+                "model": "mrp.production",
+                "purpose": "Create a draft manufacturing order after product and quantity are confirmed.",
+                "payload_template": {
+                    "model": "mrp.production",
+                    "values": {
+                        "product_id": "<product.product id>",
+                        "product_qty": "<quantity>",
+                    },
+                },
+            },
+        ],
+        "risk": "medium",
+        "approval_required": True,
+    },
 ]
 
 
