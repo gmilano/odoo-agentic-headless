@@ -1,0 +1,32 @@
+.PHONY: help up down ps logs syntax test smoke
+
+help:
+	@echo "Targets:"
+	@echo "  make up      - start Odoo + Postgres via scripts/dev-compose"
+	@echo "  make down    - stop containers"
+	@echo "  make ps      - show container status"
+	@echo "  make logs    - tail odoo container logs"
+	@echo "  make syntax  - py_compile the agentic_headless addon"
+	@echo "  make test    - run native Odoo test suite (agentic_headless tag) in the running container"
+	@echo "  make smoke   - curl the health endpoint"
+
+up:
+	scripts/dev-compose up -d
+
+down:
+	scripts/dev-compose down
+
+ps:
+	scripts/dev-compose ps
+
+logs:
+	scripts/dev-compose logs -f odoo
+
+syntax:
+	python3 -m py_compile $(shell find custom_addons/agentic_headless -name '*.py')
+
+test: syntax
+	scripts/run-tests
+
+smoke:
+	curl -sf http://localhost:8069/agentic/v1/health && echo

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Runs the native agentic_headless Odoo test suite inside the running
+# `odoo` dev-compose container.
+#
+# Why --http-port=8169: Odoo's ThreadedServer.start() spawns the HTTP daemon
+# whenever --test-enable is set, regardless of --no-http, and the main
+# container process already holds port 8069. Binding tests to a throwaway
+# port avoids an "address already in use" failure. This is a repeatable
+# wrapper around the workaround discovered manually in AH-0131/AH-0132 runs
+# (see BACKLOG.md daily notes 2026-08-01 / 2026-08-02).
+#
+# Usage:
+#   scripts/run-tests                # run full agentic_headless test suite
+#   scripts/run-tests --test-tags=/agentic_headless:TestNlSearchParser
+
+cd "$(dirname "$0")/.."
+
+TEST_TAGS="${AGENTIC_TEST_TAGS:-agentic_headless}"
+DB_NAME="${AGENTIC_TEST_DB:-odoo_agentic}"
+HTTP_PORT="${AGENTIC_TEST_HTTP_PORT:-8169}"
+
+if ! scripts/dev-compose ps --status running --services 2>/dev/null | grep -q '^odoo$'; then
+  echo "error: 'odoo' service is not running. Start it first with:" >&2
+  echo "  scripts/dev-compose up -d" >&2
+  exit 1
+fi
+
+echo "Running agentic_headless native test suite (tags: ${TEST_TAGS}, db: ${DB_NAME})..."
+
+exec scripts/dev-compose exec -T odoo \
+  odoo -d "${DB_NAME}" -u agentic_headless \
+  --test-enable --test-tags "${TEST_TAGS}" \
+  --http-port="${HTTP_PORT}" \
+  --stop-after-init \
+  "$@"
