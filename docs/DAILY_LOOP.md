@@ -24,6 +24,19 @@ scripts/dev-compose ps
 curl -s http://localhost:8069/agentic/v1/health
 ```
 
+If Python controller/model code changed, upgrading the module alone is not
+enough to exercise it over HTTP:
+
+```bash
+scripts/dev-compose exec -T odoo odoo -d odoo_agentic -u agentic_headless --stop-after-init
+scripts/dev-compose restart odoo   # required: reloads in-memory Python, not just DB/views
+```
+
+`-u agentic_headless` updates the database (views, model tables) but the
+already-running Odoo HTTP process keeps its old imported Python modules in
+memory — module-level objects like `ACTION_PLAN_TEMPLATES` will not reflect
+new code until the `odoo` container is restarted.
+
 Pick the next backlog item using this priority:
 
 1. P0 items that deepen business comprehension or agent safety.
