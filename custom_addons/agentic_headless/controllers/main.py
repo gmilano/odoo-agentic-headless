@@ -510,6 +510,40 @@ ACTION_PLAN_TEMPLATES = [
         ],
     },
     {
+        "intent": "create_purchase_order",
+        "title": "Create a purchase order",
+        "keywords": ["purchase order", "purchase request", "buy from vendor", "procure", "procurement", "vendor order", "restock from supplier"],
+        "required_models": ["purchase.order", "res.partner"],
+        "required_inputs": ["vendor", "products or order lines"],
+        "optional_inputs": ["expected delivery date", "payment terms"],
+        "operations": [
+            {
+                "operation": "search_read",
+                "endpoint": "/agentic/v1/search_read",
+                "model": "res.partner",
+                "purpose": "Resolve the vendor before creating a purchase order.",
+                "payload_template": {
+                    "model": "res.partner",
+                    "domain": [["name", "ilike", "<vendor name>"], ["supplier_rank", ">", 0]],
+                    "fields": ["name", "email", "phone", "is_company"],
+                    "limit": 5,
+                },
+            },
+            {
+                "operation": "create",
+                "endpoint": "/agentic/v1/create",
+                "model": "purchase.order",
+                "purpose": "Create a draft purchase order. Order lines should be added only after product and vendor pricing lookup.",
+                "payload_template": {
+                    "model": "purchase.order",
+                    "values": {
+                        "partner_id": "<res.partner id>",
+                    },
+                },
+            },
+        ],
+    },
+    {
         "intent": "review_financial_documents",
         "title": "Review invoices or accounting moves",
         "keywords": ["invoice", "bill", "accounting", "payment", "overdue", "cash", "receivable", "payable"],
