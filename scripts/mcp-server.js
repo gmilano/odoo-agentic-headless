@@ -82,6 +82,40 @@ const TOOLS = [
     },
   },
   {
+    name: "odoo_plan_and_submit",
+    description:
+      "Chains action_plan -> saas_onboarding module gap check -> approval_requests into one call. Given a " +
+      "natural-language goal (and optional candidate_values), builds a plan and, if it is fully resolved and " +
+      "not blocked by missing modules, submits a durable AHR-... approval request in one step. Returns status " +
+      "'blocked' (missing Odoo modules), 'needs_input' (call again with candidate_values for the listed " +
+      "unresolved_placeholders), 'not_approval_eligible' (comprehension-only plan, nothing to submit), or " +
+      "'submitted_for_approval' (approval_request created, ready for operator review).",
+    inputSchema: {
+      type: "object",
+      required: ["goal"],
+      properties: {
+        goal: {
+          type: "string",
+          description: "Business goal in natural language (e.g. 'create a purchase order to buy from vendor Acme')",
+        },
+        candidate_values: {
+          type: "object",
+          description:
+            "Map of exact placeholder strings from a prior action_plan/plan_and_submit response " +
+            "(e.g. {\"<customer name>\": \"Acme Corp\", \"<quantity>\": 5}) to concrete values.",
+        },
+        requested_by: {
+          type: "string",
+          description: "Optional label identifying the requesting agent/user (default 'agentic-api').",
+        },
+        approval_note: {
+          type: "string",
+          description: "Optional note to attach to the created approval request.",
+        },
+      },
+    },
+  },
+  {
     name: "odoo_execute_plan",
     description:
       "Execute a previously approved action plan. Requires approved=true and a durable approval_reference (AHR-...) for medium/high risk operations. Returns rollback hints.",
@@ -706,6 +740,9 @@ async function callTool(name, args) {
     case "odoo_action_plan":
       return callOdoo("/agentic/v1/action_plan", args);
 
+    case "odoo_plan_and_submit":
+      return callOdoo("/agentic/v1/plan_and_submit", args);
+
     case "odoo_execute_plan":
       return callOdoo("/agentic/v1/execute_plan", args);
 
@@ -813,7 +850,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.31.0",
+        version: "19.0.1.38.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import time
@@ -59,6 +60,24 @@ ALLOWED_OPERATIONS = [
         "risk": "low",
         "effect": "plan_operations_without_execution",
         "executes": False,
+    },
+    {
+        "name": "plan_and_submit",
+        "endpoint": "/agentic/v1/plan_and_submit",
+        "method": "POST",
+        "risk": "medium",
+        "effect": "chain_action_plan_module_gap_check_and_approval_request_submission",
+        "executes": False,
+        "requires_approval": False,
+        "notes": (
+            "Chains action_plan -> saas_onboarding module gap check -> approval_requests into one call. "
+            "Send 'goal' and optional 'candidate_values' (map of exact placeholder strings from the plan, "
+            "e.g. {\"<customer name>\": \"Acme Corp\"}, to concrete values). Returns status "
+            "'blocked' (missing Odoo modules, see module_gap_check), 'needs_input' (unresolved placeholders "
+            "remain — call again with candidate_values), 'not_approval_eligible' (plan is comprehension-only, "
+            "no create/write operations to submit), or 'submitted_for_approval' (a durable AHR-... approval "
+            "request was created and is ready for operator review). Never writes to business models directly."
+        ),
     },
     {
         "name": "execute_plan",
@@ -366,6 +385,7 @@ READ_PLAN_OPERATION_NAMES = {
     "business_cockpit",
     "capabilities",
     "action_plan",
+    "plan_and_submit",
     "risk_classification",
     "okf_bundle",
     "audit_logs",
@@ -1617,6 +1637,119 @@ class AgenticHeadlessController(http.Controller):
                 "Use search_read/schema/capabilities to resolve IDs and validate fields before execution.",
             ],
         })
+
+    @http.route(
+        "/agentic/v1/plan_and_submit",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def plan_and_submit(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        payload = read_json()
+        goal = required_string(payload, "goal")
+        if not goal:
+            return json_error("missing_goal", "Expected JSON field 'goal'.", 400)
+
+        template = select_action_plan_template(goal)
+        unavailable_models = unavailable_required_models(template)
+        module_gap_check = (
+            saas_onboarding_gap_for_unavailable_models(unavailable_models) if unavailable_models else None
+        )
+        classification = classify_operations_risk(template.get("operations") or [])
+        risk = template.get("risk") or classification["risk"]
+        approval_required = bool(template.get("approval_required") or risk in {"medium", "high"})
+        candidate_values = payload.get("candidate_values") if isinstance(payload.get("candidate_values"), dict) else {}
+
+        base_plan = {
+            "intent": template["intent"],
+            "title": template["title"],
+            "risk": risk,
+            "approval_required": approval_required,
+            "required_inputs": list(template.get("required_inputs") or []),
+            "optional_inputs": template.get("optional_inputs") or [],
+            "candidate_values": candidate_values,
+            "unavailable_models": unavailable_models,
+            "module_gap_check": module_gap_check,
+        }
+
+        if unavailable_models:
+            return json_response({
+                "ok": True,
+                "goal": goal,
+                "status": "blocked",
+                "plan": base_plan,
+                "next_step": "Resolve module_gap_check (see /agentic/v1/saas_onboarding) and install the required module(s) before this goal can be planned further.",
+            })
+
+        resolved_operations, unresolved_placeholders = resolve_operation_placeholders(
+            template.get("operations") or [], candidate_values
+        )
+        base_plan["operations"] = resolved_operations
+
+        if unresolved_placeholders:
+            return json_response({
+                "ok": True,
+                "goal": goal,
+                "status": "needs_input",
+                "plan": base_plan,
+                "unresolved_placeholders": unresolved_placeholders,
+                "next_step": "Call again with 'candidate_values' mapping each placeholder string above to a concrete value, e.g. {\"<customer name>\": \"Acme Corp\"}.",
+            })
+
+        executable_operations = [
+            {
+                "operation": operation.get("operation"),
+                "model": operation.get("model"),
+                "purpose": operation.get("purpose"),
+                "payload": operation.get("payload_template"),
+            }
+            for operation in resolved_operations
+        ]
+        normalized, validation_error = normalize_execution_operations(executable_operations)
+        if validation_error:
+            return json_response({
+                "ok": True,
+                "goal": goal,
+                "status": "not_approval_eligible",
+                "plan": base_plan,
+                "reason": "One or more plan operations are not search_read/create/write and cannot be submitted to the approval queue directly. Review the plan and execute comprehension calls manually.",
+            })
+
+        if not approval_queue_available():
+            return json_error("approval_queue_unavailable", "The agentic.approval.request model is not installed yet.", 503)
+
+        approval_model = request.env["agentic.approval.request"].sudo()
+        record = approval_model.create({
+            "name": f"Approval: {template['title'][:80]}",
+            "goal": goal,
+            "risk": risk,
+            "requested_by": required_string(payload, "requested_by") or "agentic-api",
+            "plan_json": json.dumps(
+                {"title": template["title"], "intent": template["intent"], "operations": resolved_operations},
+                default=str,
+                sort_keys=True,
+            ),
+            "normalized_operations_json": json.dumps(normalized, default=str, sort_keys=True),
+            "approval_note": required_string(payload, "approval_note"),
+        })
+        return json_response({
+            "ok": True,
+            "goal": goal,
+            "status": "submitted_for_approval",
+            "plan": base_plan,
+            "approval_request": serialize_approval_request(record, include_plan=True),
+            "execution_contract": {
+                "execute_endpoint": "/agentic/v1/execute_plan",
+                "approval_reference": record.approval_reference,
+                "next_step": "An Odoo operator must approve this request (backend or /agentic/ui/approvals) before execute_plan can consume the AHR reference.",
+            },
+        }, status=201)
 
     @http.route(
         "/agentic/v1/execute_plan",
@@ -6083,6 +6216,49 @@ def unavailable_required_models(template):
         for model_name in template.get("required_models") or []
         if not model_exists(model_name)
     ]
+
+
+def resolve_operation_placeholders(operations, candidate_values):
+    candidate_values = candidate_values if isinstance(candidate_values, dict) else {}
+    resolved = copy.deepcopy(operations or [])
+    for operation in resolved:
+        payload_template = operation.get("payload_template")
+        if isinstance(payload_template, dict):
+            operation["payload_template"] = _resolve_placeholder_value(payload_template, candidate_values)
+    unresolved = sorted({
+        placeholder
+        for operation in resolved
+        for placeholder in _collect_placeholders(operation.get("payload_template"))
+    })
+    return resolved, unresolved
+
+
+def _resolve_placeholder_value(value, candidate_values):
+    if isinstance(value, str):
+        if value in candidate_values:
+            return candidate_values[value]
+        if "<" in value and ">" in value:
+            resolved_value = value
+            for key, replacement in candidate_values.items():
+                if isinstance(key, str) and key in resolved_value:
+                    resolved_value = resolved_value.replace(key, str(replacement))
+            return resolved_value
+        return value
+    if isinstance(value, list):
+        return [_resolve_placeholder_value(item, candidate_values) for item in value]
+    if isinstance(value, dict):
+        return {key: _resolve_placeholder_value(item, candidate_values) for key, item in value.items()}
+    return value
+
+
+def _collect_placeholders(value):
+    if isinstance(value, str):
+        return [value] if "<" in value and ">" in value else []
+    if isinstance(value, list):
+        return [item for element in value for item in _collect_placeholders(element)]
+    if isinstance(value, dict):
+        return [item for element in value.values() for item in _collect_placeholders(element)]
+    return []
 
 
 def inferred_plan_risk(template):
