@@ -1679,12 +1679,30 @@ class AgenticHeadlessController(http.Controller):
         }
 
         if unavailable_models:
+            if module_gap_check and module_gap_check.get("narrative"):
+                next_step = (
+                    f"{module_gap_check['narrative']} Once installed, call plan_and_submit again with the "
+                    "same goal (and candidate_values) to submit the resolved plan for approval."
+                )
+                install_order = module_gap_check.get("install_order") or []
+                order_note = f" (install order: {' -> '.join(install_order)})" if install_order else ""
+                suggested_approval_note = (
+                    f"Blocked on goal '{goal}': requires module(s) "
+                    f"{', '.join(module_gap_check.get('required_modules') or [])}{order_note}."
+                )
+            else:
+                next_step = (
+                    "Resolve module_gap_check (see /agentic/v1/saas_onboarding) and install the required "
+                    "module(s) before this goal can be planned further."
+                )
+                suggested_approval_note = None
             return json_response({
                 "ok": True,
                 "goal": goal,
                 "status": "blocked",
                 "plan": base_plan,
-                "next_step": "Resolve module_gap_check (see /agentic/v1/saas_onboarding) and install the required module(s) before this goal can be planned further.",
+                "next_step": next_step,
+                "suggested_approval_note": suggested_approval_note,
             })
 
         resolved_operations, unresolved_placeholders = resolve_operation_placeholders(
