@@ -291,6 +291,26 @@ ALLOWED_OPERATIONS = [
         "effect": "invoke_model_method",
         "requires_approval": True,
     },
+    {
+        "name": "module_install",
+        "endpoint": "/agentic/v1/module_install",
+        "method": "POST",
+        "risk": "high",
+        "effect": "install_odoo_modules_via_ir_module_module",
+        "executes": False,
+        "requires_approval": True,
+        "admin_only": True,
+        "notes": (
+            "Send 'modules' (list of technical module names, e.g. from saas_onboarding's install_order). "
+            "Without a valid approved 'approval_reference', creates a durable AHR-... approval request and "
+            "returns status 'submitted_for_approval'. Once approved, call again with the same modules, "
+            "approved=true, and the approval_reference. Execution itself only runs when the server operator "
+            "has set AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1 (disabled by default); otherwise returns "
+            "'approved_execution_disabled' so the approval stays valid for a human to finish via the Odoo "
+            "Apps menu. Module installs change the shared database for every user and are not cleanly "
+            "reversible, so this stays admin-profile-only and off by default."
+        ),
+    },
 ]
 
 RISKY_OPERATIONS = [
@@ -298,6 +318,11 @@ RISKY_OPERATIONS = [
         "name": "call",
         "reason": "Arbitrary public model methods can trigger workflows, posting, confirmations, or integrations.",
         "current_guardrail": "Private methods are blocked. Durable approval requests exist; call execution remains blocked from execute_plan.",
+    },
+    {
+        "name": "module_install",
+        "reason": "Installing an Odoo module changes the shared database schema/feature set for every user and cannot be cleanly reversed by uninstalling.",
+        "current_guardrail": "Admin-profile-only, requires a durable approved AHR-... approval reference, and execution is disabled unless the operator sets AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1.",
     },
     {
         "name": "write_financial_records",
@@ -1141,6 +1166,166 @@ class AgenticHeadlessController(http.Controller):
             "narrative": saas_onboarding_narrative(
                 combined_text, recommended, already_installed, gaps, install_order
             ),
+        })
+
+    @http.route(
+        "/agentic/v1/module_install",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def module_install(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("module_install")
+        if profile_error:
+            return profile_error
+
+        if not model_exists("ir.module.module"):
+            return json_error("module_registry_unavailable", "ir.module.module is not available.", 503)
+
+        payload = read_json()
+        modules = payload.get("modules")
+        if isinstance(modules, str):
+            modules = [modules]
+        if not isinstance(modules, list) or not modules:
+            return json_error(
+                "missing_modules",
+                "Expected a non-empty 'modules' list of Odoo technical module names (e.g. from saas_onboarding).",
+                400,
+            )
+        modules = sorted({str(item).strip() for item in modules if str(item).strip()})
+        if not modules:
+            return json_error("missing_modules", "Expected a non-empty 'modules' list of Odoo technical module names.", 400)
+        if len(modules) > 5:
+            return json_error("too_many_modules", "module_install accepts at most 5 modules per request.", 400)
+
+        module_model = request.env["ir.module.module"].sudo()
+        found = module_model.search_read([("name", "in", modules)], fields=["name", "state"])
+        state_by_name = {item["name"]: item["state"] for item in found}
+        missing = [name for name in modules if name not in state_by_name]
+        if missing:
+            return json_error(
+                "unknown_module",
+                f"Unknown Odoo module(s): {', '.join(missing)}. Use /agentic/v1/saas_onboarding to discover module names.",
+                404,
+            )
+
+        already_installed = [name for name in modules if state_by_name[name] == "installed"]
+        gap_modules = [name for name in modules if state_by_name[name] != "installed"]
+
+        if not gap_modules:
+            return json_response({
+                "ok": True,
+                "status": "already_installed",
+                "modules": modules,
+                "already_installed": already_installed,
+                "narrative": f"All requested module(s) already installed: {', '.join(already_installed)}.",
+            })
+
+        risk_summary = (
+            "Installing an Odoo module changes the shared database schema and feature set for every user; "
+            "uninstalling afterwards does not cleanly reverse data created while the module was active. "
+            "Treated as high risk and gated behind a durable approval."
+        )
+        synthetic_operations = [{"operation": "module_install", "payload": {"modules": gap_modules}}]
+
+        approved = optional_bool(payload.get("approved"))
+        approval_reference = required_string(payload, "approval_reference")
+
+        if approved is not True or not is_durable_approval_reference(approval_reference):
+            if not approval_queue_available():
+                return json_error(
+                    "approval_queue_unavailable",
+                    "The approval queue is not installed; cannot gate module installs.",
+                    503,
+                )
+            approval_model = request.env["agentic.approval.request"].sudo()
+            record = approval_model.create({
+                "name": f"Approval: install module(s) {', '.join(gap_modules)}"[:80],
+                "goal": f"Install Odoo module(s): {', '.join(gap_modules)}",
+                "risk": "high",
+                "requested_by": required_string(payload, "requested_by") or "agentic-api",
+                "plan_json": json.dumps({
+                    "intent": "module_install",
+                    "title": f"Install Odoo module(s): {', '.join(gap_modules)}",
+                    "modules": gap_modules,
+                    "already_installed": already_installed,
+                }, default=str, sort_keys=True),
+                "normalized_operations_json": json.dumps(synthetic_operations, default=str, sort_keys=True),
+                "approval_note": required_string(payload, "approval_note") or risk_summary,
+            })
+            return json_response({
+                "ok": True,
+                "status": "submitted_for_approval",
+                "modules": modules,
+                "gap_modules": gap_modules,
+                "already_installed": already_installed,
+                "risk_classification": {"risk": "high", "summary": risk_summary},
+                "approval_request": serialize_approval_request(record, include_plan=True),
+                "execution_contract": {
+                    "confirm_endpoint": "/agentic/v1/module_install",
+                    "approval_reference": record.approval_reference,
+                    "next_step": (
+                        "An Odoo operator must approve this request (backend or /agentic/ui/approvals), then call "
+                        "module_install again with the same modules, approved=true, and this approval_reference. "
+                        "Actual execution also requires the server operator to set "
+                        "AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1; otherwise the approved request stays valid for a "
+                        "human to finish installing via the Odoo Apps menu."
+                    ),
+                },
+            }, status=201)
+
+        approval_request = validate_approval_reference(approval_reference, synthetic_operations)
+        if isinstance(approval_request, Response):
+            return approval_request
+
+        if not optional_bool(os.getenv("AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL")):
+            return json_response({
+                "ok": True,
+                "status": "approved_execution_disabled",
+                "modules": modules,
+                "gap_modules": gap_modules,
+                "already_installed": already_installed,
+                "approval_request": serialize_approval_request(approval_request, include_plan=True),
+                "narrative": (
+                    f"Approval {approval_request.approval_reference} is approved, but this server has not set "
+                    "AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1, so module_install will not execute the install. "
+                    "An operator can install the approved module(s) via the Odoo Apps menu, or the server "
+                    "operator can enable the env flag and resubmit this same request to execute it here."
+                ),
+            })
+
+        targets = module_model.search([("name", "in", gap_modules)])
+        before_states = {record.name: record.state for record in targets}
+        try:
+            targets.button_immediate_install()
+        except Exception as exc:  # noqa: BLE001 - surface Odoo module install failures to the caller
+            return json_error("module_install_failed", str(exc), 500)
+
+        after_states = {
+            item["name"]: item["state"]
+            for item in module_model.search_read([("name", "in", gap_modules)], fields=["name", "state"])
+        }
+        results = [
+            {"module": name, "state_before": before_states.get(name), "state_after": after_states.get(name)}
+            for name in gap_modules
+        ]
+        approval_request.action_mark_consumed(
+            execution_result_json=json.dumps({"executed_count": len(results), "modules": results}, default=str, sort_keys=True),
+        )
+
+        return json_response({
+            "ok": True,
+            "status": "installed",
+            "modules": modules,
+            "already_installed": already_installed,
+            "results": results,
+            "approval_request": serialize_approval_request(approval_request, include_execution_result=True),
         })
 
     @http.route(

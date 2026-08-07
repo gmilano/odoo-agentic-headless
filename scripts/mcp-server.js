@@ -618,6 +618,40 @@ const TOOLS = [
       required: [],
     },
   },
+  {
+    name: "odoo_module_install",
+    description:
+      "Request installation of Odoo module(s) (technical names, e.g. from odoo_saas_onboarding's " +
+      "install_order) behind a durable approval gate. Without a valid approved approval_reference, " +
+      "creates an AHR-... approval request and returns status 'submitted_for_approval' — an Odoo " +
+      "operator must approve it first. Once approved, call again with the same modules, approved: " +
+      "true, and the approval_reference. Even then, execution only runs if the server operator has " +
+      "enabled it (AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1); otherwise returns " +
+      "'approved_execution_disabled' and the approval stays valid for a human to finish via the Odoo " +
+      "Apps menu. Admin permission profile only — module installs change the shared database for " +
+      "every user and are not cleanly reversible.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        modules: {
+          type: "array",
+          items: { type: "string" },
+          description: "Technical Odoo module names to install (max 5), e.g. ['mrp', 'purchase'].",
+        },
+        approved: {
+          type: "boolean",
+          description: "Set true along with approval_reference to attempt execution of an already-approved request.",
+        },
+        approval_reference: {
+          type: "string",
+          description: "An AHR-... reference returned by a prior submitted_for_approval response, once approved.",
+        },
+        requested_by: { type: "string" },
+        approval_note: { type: "string" },
+      },
+      required: ["modules"],
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -819,6 +853,15 @@ async function callTool(name, args) {
       return callOdoo("/agentic/v1/saas_onboarding", body);
     }
 
+    case "odoo_module_install": {
+      const body = { modules: args.modules };
+      if (args.approved !== undefined) body.approved = args.approved;
+      if (args.approval_reference !== undefined) body.approval_reference = args.approval_reference;
+      if (args.requested_by !== undefined) body.requested_by = args.requested_by;
+      if (args.approval_note !== undefined) body.approval_note = args.approval_note;
+      return callOdoo("/agentic/v1/module_install", body);
+    }
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -850,7 +893,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.38.0",
+        version: "19.0.1.40.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
