@@ -652,6 +652,15 @@ const TOOLS = [
       required: ["modules"],
     },
   },
+  {
+    name: "odoo_multi_company_readiness",
+    description:
+      "Read-only diagnostic: lists every res.company record, reports whether more than one is active, " +
+      "which tracked ERP models carry a company_id field, and flags the current gap that every " +
+      "comprehension/read endpoint in this addon queries via sudo() without a company_id filter (so " +
+      "multi-company installs get cross-company data mixed into every response today). No side effects.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -862,6 +871,9 @@ async function callTool(name, args) {
       return callOdoo("/agentic/v1/module_install", body);
     }
 
+    case "odoo_multi_company_readiness":
+      return callOdoo("/agentic/v1/multi_company_readiness", {});
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -893,7 +905,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.40.0",
+        version: "19.0.1.41.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

@@ -268,6 +268,20 @@ ALLOWED_OPERATIONS = [
         ),
     },
     {
+        "name": "multi_company_readiness",
+        "endpoint": "/agentic/v1/multi_company_readiness",
+        "method": "GET|POST",
+        "risk": "low",
+        "effect": "read_multi_company_diagnostic",
+        "executes": False,
+        "notes": (
+            "Reports every res.company record, whether more than one is active, which tracked ERP "
+            "models carry a company_id field, and flags the current gap: all comprehension/read "
+            "endpoints query via sudo() without a company_id filter, so multi-company installs get "
+            "cross-company data in every response. Read-only diagnostic, no side effects."
+        ),
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -428,6 +442,7 @@ READ_PLAN_OPERATION_NAMES = {
     "watchlist",
     "diff_summary",
     "saas_onboarding",
+    "multi_company_readiness",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -1326,6 +1341,69 @@ class AgenticHeadlessController(http.Controller):
             "already_installed": already_installed,
             "results": results,
             "approval_request": serialize_approval_request(approval_request, include_execution_result=True),
+        })
+
+    @http.route(
+        "/agentic/v1/multi_company_readiness",
+        type="http",
+        auth="public",
+        methods=["GET", "POST"],
+        csrf=False,
+        cors="*",
+    )
+    def multi_company_readiness(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        if not model_exists("res.company"):
+            return json_error("company_model_unavailable", "res.company is not available.", 503)
+
+        companies = request.env["res.company"].sudo().search_read(
+            [], fields=["name", "currency_id", "active"]
+        )
+        active_company = request.env.company.sudo()
+
+        model_checks = [
+            company_scope_check(model_name, domain_name)
+            for model_name, domain_name, _fields in ERP_MODEL_CATALOG
+        ]
+        company_scoped_models = [item for item in model_checks if item["has_company_id"]]
+        multi_company_active = len(companies) > 1
+
+        gaps = []
+        if multi_company_active:
+            gaps.append(
+                "More than one res.company exists, but every comprehension/read endpoint in this addon "
+                "queries models via sudo() without an explicit company_id domain filter, so "
+                "business_snapshot, business_events, business_cockpit, nl_search, and entity_summary "
+                "responses aggregate records across ALL companies rather than scoping to the caller's "
+                "active company."
+            )
+        if company_scoped_models:
+            gaps.append(
+                f"{len(company_scoped_models)} tracked model(s) carry a company_id field but no endpoint "
+                "accepts a company_id filter parameter or resolves one from request.env.company.id."
+            )
+
+        return json_response({
+            "ok": True,
+            "companies": {
+                "count": len(companies),
+                "records": companies,
+                "active_company": {"id": active_company.id, "name": active_company.name}
+                if active_company
+                else None,
+            },
+            "multi_company_active": multi_company_active,
+            "models": {
+                "checked_count": len(model_checks),
+                "company_scoped_count": len(company_scoped_models),
+                "unscoped_count": len(model_checks) - len(company_scoped_models),
+                "details": model_checks,
+            },
+            "gaps": gaps,
+            "narrative": multi_company_readiness_narrative(companies, multi_company_active, company_scoped_models, gaps),
         })
 
     @http.route(
@@ -6892,6 +6970,38 @@ def saas_onboarding_narrative(intent, recommended, already_installed, gaps, inst
     if already_installed:
         installed_labels = ", ".join(item["label"] for item in already_installed)
         parts.append(f"Already covered by installed modules: {installed_labels}.")
+    return " ".join(parts)
+
+
+def company_scope_check(model_name, domain_name):
+    if not model_exists(model_name):
+        return {"model": model_name, "domain": domain_name, "available": False, "has_company_id": None}
+    model = request.env[model_name].sudo()
+    all_fields = model.fields_get(attributes=["string", "type"])
+    return {
+        "model": model_name,
+        "domain": domain_name,
+        "available": True,
+        "has_company_id": "company_id" in all_fields,
+    }
+
+
+def multi_company_readiness_narrative(companies, multi_company_active, company_scoped_models, gaps):
+    if not multi_company_active:
+        return (
+            f"Only {len(companies)} company record exists in this database, so cross-company data "
+            "leakage is not currently possible; the gaps below still apply if a second company is "
+            "created later."
+        )
+    scoped_domains = ", ".join(sorted({item["domain"] for item in company_scoped_models})) or "none"
+    parts = [
+        f"{len(companies)} companies exist in this database ({', '.join(c['name'] for c in companies)}).",
+        f"{len(company_scoped_models)} tracked ERP model(s) are company-scoped in Odoo ({scoped_domains}) "
+        "but every agentic_headless read endpoint currently reads via sudo() with no company_id filter, "
+        "so responses mix data from every company.",
+    ]
+    if gaps:
+        parts.append("This is a real multi-company readiness gap, not yet a blocking bug for single-company demos.")
     return " ".join(parts)
 
 
