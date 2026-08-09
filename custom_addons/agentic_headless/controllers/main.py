@@ -952,13 +952,18 @@ class AgenticHeadlessController(http.Controller):
         payload = read_json()
         sample_limit = min(bounded_limit(payload.get("sample_limit", SNAPSHOT_SAMPLE_LIMIT)), 10)
         modules = installed_modules()
-        surface = [model_snapshot(model, domain, fields, sample_limit) for model, domain, fields in ERP_MODEL_CATALOG]
+        company_scope = resolve_snapshot_company_scope(payload)
+        surface = [
+            model_snapshot(model, domain, fields, sample_limit, company_scope["domain_clause"])
+            for model, domain, fields in ERP_MODEL_CATALOG
+        ]
         available = [item for item in surface if item["available"]]
 
         return json_response({
             "ok": True,
             "database": getattr(request.env.cr, "dbname", None),
             "company": company_snapshot(),
+            "company_scope": company_scope["report"],
             "installed_modules": {
                 "count": len(modules),
                 "names": modules[:80],
@@ -4081,7 +4086,7 @@ def company_snapshot():
     }
 
 
-def model_snapshot(model_name, domain_name, requested_fields, sample_limit):
+def model_snapshot(model_name, domain_name, requested_fields, sample_limit, company_domain_clause=None):
     if not model_exists(model_name):
         return {
             "model": model_name,
@@ -4089,15 +4094,18 @@ def model_snapshot(model_name, domain_name, requested_fields, sample_limit):
             "available": False,
             "count": 0,
             "sample": [],
+            "company_scoped": False,
         }
 
     model = request.env[model_name].sudo().with_context(agentic_headless=True)
     fields = available_fields(model, requested_fields)
-    count = model.search_count([])
+    company_scoped = bool(company_domain_clause) and "company_id" in model._fields
+    domain = list(company_domain_clause) if company_scoped else []
+    count = model.search_count(domain)
     sample = []
     if fields and count:
         sample = model.search_read(
-            domain=[],
+            domain=domain,
             fields=fields,
             limit=sample_limit,
             order=default_order(model),
@@ -4109,6 +4117,58 @@ def model_snapshot(model_name, domain_name, requested_fields, sample_limit):
         "count": count,
         "fields": fields,
         "sample": sample,
+        "company_scoped": company_scoped,
+    }
+
+
+def resolve_snapshot_company_scope(payload):
+    """Resolve the company_id domain scope for business_snapshot.
+
+    Defaults to scoping tracked ERP models to the caller's active company
+    (request.env.company.id) so a real multi-company install does not
+    silently aggregate counts across every company. Accepts an explicit
+    `company_id` to inspect a different company, or `all_companies: true`
+    to opt out of scoping entirely (diagnostic/back-compat escape hatch).
+    Follow-up from AH-0138's finding that comprehension endpoints queried
+    via .sudo() with no company_id filter.
+    """
+    if payload.get("all_companies"):
+        return {
+            "domain_clause": None,
+            "report": {
+                "scoped": False,
+                "company_id": None,
+                "reason": "all_companies=true requested",
+            },
+        }
+
+    requested_company_id = optional_int(payload.get("company_id"))
+    company_id = requested_company_id
+    if not company_id and model_exists("res.company"):
+        company_id = request.env.company.id
+
+    if not company_id:
+        return {
+            "domain_clause": None,
+            "report": {
+                "scoped": False,
+                "company_id": None,
+                "reason": "no active company available",
+            },
+        }
+
+    # Mirror Odoo's own multi-company record rule convention: company_id=False
+    # means the record is shared across every company, not "belongs to no
+    # company". A naive [("company_id", "=", company_id)] filter would wrongly
+    # exclude those shared records (verified against this seeded DB: res.partner
+    # dropped from 4 to 1 without the "|" clause below).
+    return {
+        "domain_clause": ["|", ("company_id", "=", False), ("company_id", "=", company_id)],
+        "report": {
+            "scoped": True,
+            "company_id": company_id,
+            "requested": requested_company_id is not None,
+        },
     }
 
 
