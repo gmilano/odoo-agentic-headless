@@ -952,7 +952,7 @@ class AgenticHeadlessController(http.Controller):
         payload = read_json()
         sample_limit = min(bounded_limit(payload.get("sample_limit", SNAPSHOT_SAMPLE_LIMIT)), 10)
         modules = installed_modules()
-        company_scope = resolve_snapshot_company_scope(payload)
+        company_scope = resolve_company_scope(payload)
         surface = [
             model_snapshot(model, domain, fields, sample_limit, company_scope["domain_clause"])
             for model, domain, fields in ERP_MODEL_CATALOG
@@ -990,9 +990,12 @@ class AgenticHeadlessController(http.Controller):
         limit = min(bounded_limit(payload.get("limit", 50)), 100)
         since_days = bounded_days(payload.get("since_days", 7))
         since = odoo_fields.Datetime.now() - timedelta(days=since_days)
+        company_scope = resolve_company_scope(payload)
 
         model_results = [
-            normalized_model_events(model, domain, requested_fields, since, limit)
+            normalized_model_events(
+                model, domain, requested_fields, since, limit, company_scope["domain_clause"]
+            )
             for model, domain, requested_fields in BUSINESS_EVENT_MODEL_CATALOG
         ]
         events = sorted(
@@ -1013,12 +1016,14 @@ class AgenticHeadlessController(http.Controller):
                 "since": odoo_fields.Datetime.to_string(since),
                 "limit": limit,
             },
+            "company_scope": company_scope["report"],
             "coverage": [
                 {
                     "domain": result["domain"],
                     "model": result["model"],
                     "available": result["available"],
                     "count": result["count"],
+                    "company_scoped": result.get("company_scoped", False),
                 }
                 for result in model_results
             ],
@@ -4121,16 +4126,20 @@ def model_snapshot(model_name, domain_name, requested_fields, sample_limit, comp
     }
 
 
-def resolve_snapshot_company_scope(payload):
-    """Resolve the company_id domain scope for business_snapshot.
+def resolve_company_scope(payload):
+    """Resolve the company_id domain scope for a comprehension endpoint.
 
     Defaults to scoping tracked ERP models to the caller's active company
     (request.env.company.id) so a real multi-company install does not
     silently aggregate counts across every company. Accepts an explicit
     `company_id` to inspect a different company, or `all_companies: true`
     to opt out of scoping entirely (diagnostic/back-compat escape hatch).
-    Follow-up from AH-0138's finding that comprehension endpoints queried
-    via .sudo() with no company_id filter.
+
+    Originated in AH-0139 as `resolve_snapshot_company_scope` (business_snapshot
+    only); generalized in AH-0140 so `business_events` can reuse the same
+    domain-clause + report shape instead of duplicating this logic, per the
+    AH-0139 follow-up ("extract into a shared helper once a second endpoint
+    needs it"). Any endpoint scoping models by company_id should call this.
     """
     if payload.get("all_companies"):
         return {
@@ -4432,7 +4441,7 @@ def business_cockpit_insights(cockpit):
     return insights
 
 
-def normalized_model_events(model_name, domain_name, requested_fields, since, limit):
+def normalized_model_events(model_name, domain_name, requested_fields, since, limit, company_domain_clause=None):
     if not model_exists(model_name):
         return {
             "model": model_name,
@@ -4440,6 +4449,7 @@ def normalized_model_events(model_name, domain_name, requested_fields, since, li
             "available": False,
             "count": 0,
             "events": [],
+            "company_scoped": False,
         }
 
     model = request.env[model_name].sudo().with_context(agentic_headless=True)
@@ -4452,13 +4462,17 @@ def normalized_model_events(model_name, domain_name, requested_fields, since, li
             "available": True,
             "count": 0,
             "events": [],
+            "company_scoped": False,
         }
+
+    company_scoped = bool(company_domain_clause) and "company_id" in all_fields
+    domain = (list(company_domain_clause) + date_domain) if company_scoped else date_domain
 
     fields = available_fields(model, requested_fields)
     if "display_name" not in fields:
         fields.append("display_name")
     rows = model.search_read(
-        domain=date_domain,
+        domain=domain,
         fields=fields,
         limit=limit,
         order=default_order(model),
@@ -4472,6 +4486,7 @@ def normalized_model_events(model_name, domain_name, requested_fields, since, li
             normalize_business_event(model_name, domain_name, row)
             for row in rows
         ],
+        "company_scoped": company_scoped,
     }
 
 
