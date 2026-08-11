@@ -81,7 +81,24 @@ const TOOLS = [
       "Get an executive business cockpit: revenue, CRM pipeline, cash exposure (receivables/payables), inventory risk, delivery risk, and pending approval requests.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        limit: {
+          type: "integer",
+          description: "Max sample records per cockpit section (default 20, max 50)",
+          default: 20,
+        },
+        company_id: {
+          type: "integer",
+          description:
+            "Inspect a specific res.company id instead of the caller's active company. Only applies to models with a company_id field.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "Set true to disable company scoping and aggregate cockpit metrics across every company (diagnostic escape hatch; default is scoped to the active company).",
+          default: false,
+        },
+      },
     },
   },
   {
@@ -927,7 +944,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.43.0",
+        version: "19.0.1.44.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

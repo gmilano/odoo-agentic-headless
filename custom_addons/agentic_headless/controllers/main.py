@@ -1432,18 +1432,21 @@ class AgenticHeadlessController(http.Controller):
         payload = read_json()
         limit = min(bounded_limit(payload.get("limit", 20)), 50)
         currency = company_currency_name()
+        scope = resolve_company_scope(payload)
+        company_domain_clause = scope["domain_clause"]
         cockpit = {
-            "revenue": cockpit_revenue(limit, currency),
-            "pipeline": cockpit_pipeline(limit, currency),
-            "cash": cockpit_cash(limit, currency),
-            "inventory_risk": cockpit_inventory_risk(limit),
-            "delivery_risk": cockpit_delivery_risk(limit),
+            "revenue": cockpit_revenue(limit, currency, company_domain_clause),
+            "pipeline": cockpit_pipeline(limit, currency, company_domain_clause),
+            "cash": cockpit_cash(limit, currency, company_domain_clause),
+            "inventory_risk": cockpit_inventory_risk(limit, company_domain_clause),
+            "delivery_risk": cockpit_delivery_risk(limit, company_domain_clause),
             "approvals": cockpit_approvals(limit),
         }
         return json_response({
             "ok": True,
             "database": getattr(request.env.cr, "dbname", None),
             "company": company_snapshot(),
+            "company_scope": scope["report"],
             "as_of": odoo_fields.Datetime.to_string(odoo_fields.Datetime.now()),
             "limit": limit,
             "cockpit": cockpit,
@@ -4206,9 +4209,16 @@ def cockpit_fields(model):
     return set(model._fields)
 
 
-def cockpit_domain(model, clauses):
+def cockpit_domain(model, clauses, company_domain_clause=None):
     fields = cockpit_fields(model)
-    return [clause for clause in clauses if not clause or clause[0] in fields]
+    domain = [clause for clause in clauses if not clause or clause[0] in fields]
+    if company_domain_clause and "company_id" in fields:
+        domain = list(company_domain_clause) + domain
+    return domain
+
+
+def cockpit_company_scoped(model, company_domain_clause):
+    return bool(company_domain_clause) and "company_id" in cockpit_fields(model)
 
 
 def cockpit_search_read(model, domain, fields, limit, order=None):
@@ -4243,18 +4253,19 @@ def cockpit_count(model, domain):
     return model.search_count(domain)
 
 
-def cockpit_revenue(limit, currency):
+def cockpit_revenue(limit, currency, company_domain_clause=None):
     model = cockpit_model("sale.order")
     if model is None:
         return cockpit_model_unavailable("sale.order")
 
-    confirmed_domain = cockpit_domain(model, [("state", "in", ["sale", "done"])])
-    quotation_domain = cockpit_domain(model, [("state", "in", ["draft", "sent"])])
+    confirmed_domain = cockpit_domain(model, [("state", "in", ["sale", "done"])], company_domain_clause)
+    quotation_domain = cockpit_domain(model, [("state", "in", ["draft", "sent"])], company_domain_clause)
     fields = ["name", "partner_id", "state", "amount_total", "date_order", "invoice_status"]
     return {
         "available": True,
         "model": "sale.order",
         "currency": currency,
+        "company_scoped": cockpit_company_scoped(model, company_domain_clause),
         "confirmed_total": cockpit_sum(model, confirmed_domain, "amount_total"),
         "confirmed_count": cockpit_count(model, confirmed_domain),
         "quotation_total": cockpit_sum(model, quotation_domain, "amount_total"),
@@ -4263,12 +4274,12 @@ def cockpit_revenue(limit, currency):
     }
 
 
-def cockpit_pipeline(limit, currency):
+def cockpit_pipeline(limit, currency, company_domain_clause=None):
     model = cockpit_model("crm.lead")
     if model is None:
         return cockpit_model_unavailable("crm.lead")
 
-    domain = cockpit_domain(model, [("active", "=", True)])
+    domain = cockpit_domain(model, [("active", "=", True)], company_domain_clause)
     rows = cockpit_search_read(
         model,
         domain,
@@ -4285,6 +4296,7 @@ def cockpit_pipeline(limit, currency):
         "available": True,
         "model": "crm.lead",
         "currency": currency,
+        "company_scoped": cockpit_company_scoped(model, company_domain_clause),
         "open_count": cockpit_count(model, domain),
         "sample_total_expected_revenue": total,
         "sample_weighted_expected_revenue": weighted,
@@ -4293,7 +4305,7 @@ def cockpit_pipeline(limit, currency):
     }
 
 
-def cockpit_cash(limit, currency):
+def cockpit_cash(limit, currency, company_domain_clause=None):
     model = cockpit_model("account.move")
     if model is None:
         return cockpit_model_unavailable("account.move")
@@ -4305,6 +4317,7 @@ def cockpit_cash(limit, currency):
             ("state", "=", "posted"),
             ("payment_state", "in", ["not_paid", "partial"]),
         ],
+        company_domain_clause,
     )
     payable_domain = cockpit_domain(
         model,
@@ -4313,6 +4326,7 @@ def cockpit_cash(limit, currency):
             ("state", "=", "posted"),
             ("payment_state", "in", ["not_paid", "partial"]),
         ],
+        company_domain_clause,
     )
     amount_field = "amount_residual" if "amount_residual" in model._fields else "amount_total"
     fields = ["name", "partner_id", "move_type", "state", "payment_state", amount_field, "invoice_date_due"]
@@ -4320,6 +4334,7 @@ def cockpit_cash(limit, currency):
         "available": True,
         "model": "account.move",
         "currency": currency,
+        "company_scoped": cockpit_company_scoped(model, company_domain_clause),
         "open_receivables_total": cockpit_sum(model, receivable_domain, amount_field),
         "open_receivables_count": cockpit_count(model, receivable_domain),
         "open_payables_total": cockpit_sum(model, payable_domain, amount_field),
@@ -4329,17 +4344,18 @@ def cockpit_cash(limit, currency):
     }
 
 
-def cockpit_inventory_risk(limit):
+def cockpit_inventory_risk(limit, company_domain_clause=None):
     model = cockpit_model("stock.quant")
     if model is None:
         return cockpit_model_unavailable("stock.quant")
 
-    negative_domain = cockpit_domain(model, [("quantity", "<", 0)])
-    reserved_domain = cockpit_domain(model, [("reserved_quantity", ">", 0)])
+    negative_domain = cockpit_domain(model, [("quantity", "<", 0)], company_domain_clause)
+    reserved_domain = cockpit_domain(model, [("reserved_quantity", ">", 0)], company_domain_clause)
     fields = ["product_id", "location_id", "quantity", "reserved_quantity", "available_quantity"]
     return {
         "available": True,
         "model": "stock.quant",
+        "company_scoped": cockpit_company_scoped(model, company_domain_clause),
         "negative_stock_count": cockpit_count(model, negative_domain),
         "reserved_stock_count": cockpit_count(model, reserved_domain),
         "negative_stock": cockpit_search_read(model, negative_domain, fields, limit, order="quantity asc"),
@@ -4347,7 +4363,7 @@ def cockpit_inventory_risk(limit):
     }
 
 
-def cockpit_delivery_risk(limit):
+def cockpit_delivery_risk(limit, company_domain_clause=None):
     model = cockpit_model("stock.picking")
     if model is None:
         return cockpit_model_unavailable("stock.picking")
@@ -4360,11 +4376,13 @@ def cockpit_delivery_risk(limit):
             ("scheduled_date", "<", now),
             ("picking_type_code", "=", "outgoing"),
         ],
+        company_domain_clause,
     )
     fields = ["name", "partner_id", "state", "scheduled_date", "picking_type_id", "origin"]
     return {
         "available": True,
         "model": "stock.picking",
+        "company_scoped": cockpit_company_scoped(model, company_domain_clause),
         "overdue_outgoing_count": cockpit_count(model, domain),
         "overdue_outgoing": cockpit_search_read(model, domain, fields, limit, order="scheduled_date asc"),
     }
