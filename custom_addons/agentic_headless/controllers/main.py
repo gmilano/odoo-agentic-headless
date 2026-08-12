@@ -2304,6 +2304,7 @@ class AgenticHeadlessController(http.Controller):
             since_dt = odoo_fields.Datetime.now() - timedelta(days=3)
         now_dt = odoo_fields.Datetime.now()
         next_since = odoo_fields.Datetime.to_string(now_dt)
+        company_scope = resolve_company_scope(payload)
 
         # ── Capabilities summary ────────────────────────────────────────────────
         modules = installed_modules()
@@ -2316,7 +2317,10 @@ class AgenticHeadlessController(http.Controller):
         }
 
         # ── Business snapshot (counts only, no sample records) ─────────────────
-        surface = [model_snapshot(model, domain, [], 0) for model, domain, _fields in ERP_MODEL_CATALOG]
+        surface = [
+            model_snapshot(model, domain, [], 0, company_scope["domain_clause"])
+            for model, domain, _fields in ERP_MODEL_CATALOG
+        ]
         available = [item for item in surface if item["available"]]
         trend = business_snapshot_trend(surface)
         snapshot_summary = {
@@ -2336,7 +2340,9 @@ class AgenticHeadlessController(http.Controller):
 
         # ── Events headline (since cursor or last 3 days, up to 10 events) ─────
         model_results = [
-            normalized_model_events(model, domain, requested_fields, since_dt, 10)
+            normalized_model_events(
+                model, domain, requested_fields, since_dt, 10, company_scope["domain_clause"]
+            )
             for model, domain, requested_fields in BUSINESS_EVENT_MODEL_CATALOG
         ]
         all_events = sorted(
@@ -2374,6 +2380,7 @@ class AgenticHeadlessController(http.Controller):
                 "Call /agentic/v1/business_cockpit for financial metrics or "
                 "/agentic/v1/action_plan to plan a workflow."
             ),
+            "company_scope": company_scope["report"],
             "capabilities": caps_summary,
             "snapshot": snapshot_summary,
             "approvals": approvals_summary,
@@ -2410,15 +2417,17 @@ class AgenticHeadlessController(http.Controller):
         now_dt = odoo_fields.Datetime.now()
         since_dt = now_dt - timedelta(days=period_days)
         as_of = odoo_fields.Datetime.to_string(now_dt)
+        company_scope = resolve_company_scope(payload)
+        company_domain_clause = company_scope["domain_clause"]
 
         # ── Cockpit metrics (reuse existing helpers) ────────────────────────────
         currency = company_currency_name()
         cockpit_limit = 50
-        revenue = cockpit_revenue(cockpit_limit, currency)
-        pipeline = cockpit_pipeline(cockpit_limit, currency)
-        cash = cockpit_cash(cockpit_limit, currency)
-        inventory = cockpit_inventory_risk(cockpit_limit)
-        delivery = cockpit_delivery_risk(cockpit_limit)
+        revenue = cockpit_revenue(cockpit_limit, currency, company_domain_clause)
+        pipeline = cockpit_pipeline(cockpit_limit, currency, company_domain_clause)
+        cash = cockpit_cash(cockpit_limit, currency, company_domain_clause)
+        inventory = cockpit_inventory_risk(cockpit_limit, company_domain_clause)
+        delivery = cockpit_delivery_risk(cockpit_limit, company_domain_clause)
         approvals = cockpit_approvals(cockpit_limit)
 
         metrics = {
@@ -2437,7 +2446,9 @@ class AgenticHeadlessController(http.Controller):
 
         # ── Business events in the period window ────────────────────────────────
         model_results = [
-            normalized_model_events(model, domain, requested_fields, since_dt, 5)
+            normalized_model_events(
+                model, domain, requested_fields, since_dt, 5, company_domain_clause
+            )
             for model, domain, requested_fields in BUSINESS_EVENT_MODEL_CATALOG
         ]
         recent_events = sorted(
@@ -2488,6 +2499,7 @@ class AgenticHeadlessController(http.Controller):
             "as_of": as_of,
             "period": period,
             "period_days": period_days,
+            "company_scope": company_scope["report"],
             "headline": headline,
             "briefing": briefing,
             "alert_count": len(alerts),

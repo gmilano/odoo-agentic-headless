@@ -350,6 +350,17 @@ const TOOLS = [
           description:
             "ISO-8601 timestamp cursor. When provided, only events after this timestamp are returned. Use the 'next_since' value from the previous response to chain incremental refreshes.",
         },
+        company_id: {
+          type: "integer",
+          description:
+            "Inspect a specific res.company id instead of the caller's active company. Only applies to models with a company_id field.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "Set true to disable company scoping and count records/events across every company (diagnostic escape hatch; default is scoped to the active company).",
+          default: false,
+        },
       },
     },
   },
@@ -367,6 +378,17 @@ const TOOLS = [
           enum: ["today", "week", "month"],
           description:
             "Time window for recent business events. 'today' = last 24h, 'week' = last 7 days, 'month' = last 30 days. Default: 'today'.",
+        },
+        company_id: {
+          type: "integer",
+          description:
+            "Inspect a specific res.company id instead of the caller's active company. Only applies to cockpit metrics/models with a company_id field.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "Set true to disable company scoping and aggregate digest metrics across every company (diagnostic escape hatch; default is scoped to the active company).",
+          default: false,
         },
       },
     },
@@ -857,11 +879,21 @@ async function callTool(name, args) {
     case "odoo_events_poll":
       return callOdooEventsStream(args.since, args.domains);
 
-    case "odoo_agent_context":
-      return callOdoo("/agentic/v1/agent_context", args.since ? { since: args.since } : {});
+    case "odoo_agent_context": {
+      const contextBody = {};
+      if (args.since) contextBody.since = args.since;
+      if (args.company_id !== undefined) contextBody.company_id = args.company_id;
+      if (args.all_companies !== undefined) contextBody.all_companies = args.all_companies;
+      return callOdoo("/agentic/v1/agent_context", contextBody);
+    }
 
-    case "odoo_agent_digest":
-      return callOdoo("/agentic/v1/agent_digest", args.period ? { period: args.period } : {});
+    case "odoo_agent_digest": {
+      const digestBody = {};
+      if (args.period) digestBody.period = args.period;
+      if (args.company_id !== undefined) digestBody.company_id = args.company_id;
+      if (args.all_companies !== undefined) digestBody.all_companies = args.all_companies;
+      return callOdoo("/agentic/v1/agent_digest", digestBody);
+    }
 
     case "odoo_nl_search":
       return callOdoo("/agentic/v1/nl_search", args);
@@ -944,7 +976,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.44.0",
+        version: "19.0.1.45.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
