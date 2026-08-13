@@ -617,6 +617,17 @@ const TOOLS = [
           description:
             "How many top pending approvals to deep-dive, including their operations and entity summaries (default 3, max 5).",
         },
+        company_id: {
+          type: "integer",
+          description:
+            "Inspect a specific res.company id instead of the caller's active company. Only applies to models with a company_id field.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "Set true to disable company scoping and count records across every company (diagnostic escape hatch; default is scoped to the active company).",
+          default: false,
+        },
       },
       required: [],
     },
@@ -915,6 +926,8 @@ async function callTool(name, args) {
       if (args.since) body.since = args.since;
       if (args.period) body.period = args.period;
       if (args.max_approvals !== undefined) body.max_approvals = args.max_approvals;
+      if (args.company_id !== undefined) body.company_id = args.company_id;
+      if (args.all_companies !== undefined) body.all_companies = args.all_companies;
       return callOdoo("/agentic/v1/context_primer", body);
     }
 
@@ -976,7 +989,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.45.0",
+        version: "19.0.1.46.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

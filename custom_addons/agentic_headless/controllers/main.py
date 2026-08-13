@@ -2995,6 +2995,9 @@ class AgenticHeadlessController(http.Controller):
         except (TypeError, ValueError):
             max_approvals = 3
 
+        company_scope = resolve_company_scope(payload)
+        company_domain_clause = company_scope["domain_clause"]
+
         # ── Capabilities summary ─────────────────────────────────────────────────
         modules = installed_modules()
         profile_name, _, _ = resolve_active_profile()
@@ -3006,7 +3009,10 @@ class AgenticHeadlessController(http.Controller):
         }
 
         # ── Business snapshot (counts only, no sample records) ───────────────────
-        surface = [model_snapshot(model, domain, [], 0) for model, domain, _fields in ERP_MODEL_CATALOG]
+        surface = [
+            model_snapshot(model, domain, [], 0, company_domain_clause)
+            for model, domain, _fields in ERP_MODEL_CATALOG
+        ]
         available = [item for item in surface if item["available"]]
         trend = business_snapshot_trend(surface)
         snapshot = {
@@ -3020,7 +3026,7 @@ class AgenticHeadlessController(http.Controller):
 
         # ── Events headline (since cursor or last 3 days, up to 10) ─────────────
         event_results = [
-            normalized_model_events(m, d, f, since_dt, 10)
+            normalized_model_events(m, d, f, since_dt, 10, company_domain_clause)
             for m, d, f in BUSINESS_EVENT_MODEL_CATALOG
         ]
         all_events = sorted(
@@ -3047,11 +3053,11 @@ class AgenticHeadlessController(http.Controller):
         # ── Digest: cockpit metrics → alerts → recommendations → narrative ───────
         currency = company_currency_name()
         cockpit_limit = 50
-        revenue = cockpit_revenue(cockpit_limit, currency)
-        pipeline = cockpit_pipeline(cockpit_limit, currency)
-        cash = cockpit_cash(cockpit_limit, currency)
-        inventory = cockpit_inventory_risk(cockpit_limit)
-        delivery = cockpit_delivery_risk(cockpit_limit)
+        revenue = cockpit_revenue(cockpit_limit, currency, company_domain_clause)
+        pipeline = cockpit_pipeline(cockpit_limit, currency, company_domain_clause)
+        cash = cockpit_cash(cockpit_limit, currency, company_domain_clause)
+        inventory = cockpit_inventory_risk(cockpit_limit, company_domain_clause)
+        delivery = cockpit_delivery_risk(cockpit_limit, company_domain_clause)
         approvals_cockpit = cockpit_approvals(cockpit_limit)
 
         metrics = {
@@ -3213,6 +3219,7 @@ class AgenticHeadlessController(http.Controller):
             "as_of": as_of,
             "next_since": as_of,
             "period": period,
+            "company_scope": company_scope["report"],
             "capabilities": capabilities,
             "snapshot": snapshot,
             "events": events,
