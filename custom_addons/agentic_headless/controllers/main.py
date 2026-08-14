@@ -2571,6 +2571,8 @@ class AgenticHeadlessController(http.Controller):
         parsed = parse_nl_search_query(query_text)
         entity = parsed["entity"]
         model_name = entity["model"]
+        company_scope = resolve_company_scope(payload)
+        company_domain_clause = company_scope["domain_clause"]
 
         if not model_exists(model_name):
             return json_response({
@@ -2595,14 +2597,17 @@ class AgenticHeadlessController(http.Controller):
         if "id" not in fields_to_fetch:
             fields_to_fetch.insert(0, "id")
 
+        company_scoped = bool(company_domain_clause) and "company_id" in all_fields
+        search_domain = (list(company_domain_clause) + parsed["domain"]) if company_scoped else parsed["domain"]
+
         try:
             records = model.search_read(
-                parsed["domain"],
+                search_domain,
                 fields=fields_to_fetch,
                 limit=limit,
                 order=default_order(model),
             )
-            total = model.search_count(parsed["domain"])
+            total = model.search_count(search_domain)
         except Exception as exc:
             return json_error("search_failed", str(exc), 500)
 
@@ -2612,7 +2617,8 @@ class AgenticHeadlessController(http.Controller):
             "parsed_query": parsed["interpretation"],
             "entity": entity["label"],
             "model": model_name,
-            "domain": parsed["domain"],
+            "domain": search_domain,
+            "company_scope": {**company_scope["report"], "company_scoped": company_scoped},
             "fields": fields_to_fetch,
             "count": len(records),
             "total_matching": total,
