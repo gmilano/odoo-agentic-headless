@@ -2646,6 +2646,10 @@ class AgenticHeadlessController(http.Controller):
           or entity alias (e.g. "invoice", "sale_order", "opportunity", "delivery").
         - ``id`` (required): integer record ID.
         - ``fields`` (optional): list of additional Odoo field names to include.
+        - ``company_id`` / ``all_companies`` (optional): same company-scoping
+          contract as ``business_snapshot``/``nl_search``. When the resolved
+          model carries ``company_id``, a record belonging to a different
+          company reports ``not_found`` rather than leaking its data.
         """
         auth_error = require_api_key()
         if auth_error:
@@ -2695,8 +2699,15 @@ class AgenticHeadlessController(http.Controller):
             if auto in available_fields and auto not in fields_to_fetch:
                 fields_to_fetch.append(auto)
 
+        company_scope = resolve_company_scope(payload)
+        company_domain_clause = company_scope["domain_clause"]
+        entity_company_scoped = bool(company_domain_clause) and "company_id" in available_fields
+        read_domain = [("id", "=", record_id)]
+        if entity_company_scoped:
+            read_domain = list(company_domain_clause) + read_domain
+
         try:
-            records = model.search_read([("id", "=", record_id)], fields=fields_to_fetch, limit=1)
+            records = model.search_read(read_domain, fields=fields_to_fetch, limit=1)
         except Exception as exc:
             return json_error("read_failed", str(exc), 500)
 
@@ -2736,6 +2747,8 @@ class AgenticHeadlessController(http.Controller):
             "fields_returned": fields_to_fetch,
             "relations": relations,
             "action_hints": config.get("action_hints", default_hints),
+            "company_scope": company_scope["report"],
+            "company_scoped": entity_company_scoped,
         })
 
     @http.route(
@@ -2752,6 +2765,9 @@ class AgenticHeadlessController(http.Controller):
         POST body:
         - ``entities`` (required): list of {model, id} objects. Model may be an alias.
         - ``fields`` (optional): extra field names to include in every record.
+        - ``company_id`` / ``all_companies`` (optional): same company-scoping
+          contract as ``entity_summary``, resolved once and applied to every
+          entity whose model carries ``company_id``.
 
         Returns a results array with one entry per input entity, each either a
         full entity_summary payload (ok=True) or an error object (ok=False).
@@ -2787,6 +2803,9 @@ class AgenticHeadlessController(http.Controller):
         extra_fields = payload.get("fields") or []
         if not isinstance(extra_fields, list):
             extra_fields = []
+
+        company_scope = resolve_company_scope(payload)
+        company_domain_clause = company_scope["domain_clause"]
 
         results = []
         ok_count = 0
@@ -2869,8 +2888,13 @@ class AgenticHeadlessController(http.Controller):
                 if auto in available_fields and auto not in fields_to_fetch:
                     fields_to_fetch.append(auto)
 
+            entity_company_scoped = bool(company_domain_clause) and "company_id" in available_fields
+            read_domain = [("id", "=", record_id)]
+            if entity_company_scoped:
+                read_domain = list(company_domain_clause) + read_domain
+
             try:
-                records = model.search_read([("id", "=", record_id)], fields=fields_to_fetch, limit=1)
+                records = model.search_read(read_domain, fields=fields_to_fetch, limit=1)
             except Exception as exc:
                 results.append({
                     "ok": False,
@@ -2928,6 +2952,7 @@ class AgenticHeadlessController(http.Controller):
                 "fields_returned": fields_to_fetch,
                 "relations": relations,
                 "action_hints": config.get("action_hints", default_hints),
+                "company_scoped": entity_company_scoped,
             })
             ok_count += 1
 
@@ -2937,6 +2962,7 @@ class AgenticHeadlessController(http.Controller):
             "ok_count": ok_count,
             "error_count": error_count,
             "results": results,
+            "company_scope": company_scope["report"],
         })
 
     @http.route(

@@ -462,6 +462,17 @@ const TOOLS = [
           items: { type: "string" },
           description: "Additional Odoo field names to include beyond the entity-specific key fields.",
         },
+        company_id: {
+          type: "integer",
+          description:
+            "Inspect the record as if scoped to a specific res.company id instead of the caller's active company. Only applies to models with a company_id field; a record belonging to a different company reports not_found.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "Set true to disable company scoping (diagnostic escape hatch; default is scoped to the active company).",
+          default: false,
+        },
       },
     },
   },
@@ -547,6 +558,17 @@ const TOOLS = [
           items: { type: "string" },
           description:
             "Extra Odoo field names to include in every record (in addition to the default key fields).",
+        },
+        company_id: {
+          type: "integer",
+          description:
+            "Resolve one company scope for the whole batch instead of the caller's active company. Only applies per-entity to models with a company_id field; a record belonging to a different company reports not_found.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "Set true to disable company scoping for the whole batch (diagnostic escape hatch; default is scoped to the active company).",
+          default: false,
         },
       },
     },
@@ -1000,7 +1022,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.47.0",
+        version: "19.0.1.48.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
