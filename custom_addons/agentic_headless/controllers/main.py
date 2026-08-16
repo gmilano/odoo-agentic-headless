@@ -6,8 +6,10 @@ from datetime import timedelta
 from html import escape
 from urllib.parse import quote
 
+from odoo import SUPERUSER_ID
 from odoo import fields as odoo_fields
 from odoo import http
+from odoo.exceptions import UserError
 from odoo.http import Response, request
 
 
@@ -322,7 +324,10 @@ ALLOWED_OPERATIONS = [
             "has set AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1 (disabled by default); otherwise returns "
             "'approved_execution_disabled' so the approval stays valid for a human to finish via the Odoo "
             "Apps menu. Module installs change the shared database for every user and are not cleanly "
-            "reversible, so this stays admin-profile-only and off by default."
+            "reversible, so this stays admin-profile-only and off by default. Pass 'async': true on the "
+            "approved execution call to schedule the install as a one-shot ir.cron job instead of running "
+            "button_immediate_install() inline in the HTTP request (returns 'install_scheduled'); recommended "
+            "since the install commits the transaction and reloads the Odoo registry."
         ),
     },
 ]
@@ -1325,24 +1330,59 @@ class AgenticHeadlessController(http.Controller):
                 ),
             })
 
-        targets = module_model.search([("name", "in", gap_modules)])
-        before_states = {record.name: record.state for record in targets}
+        if optional_bool(payload.get("async")):
+            if not model_exists("ir.cron"):
+                return json_error("cron_unavailable", "ir.cron is not available; cannot schedule an async install.", 503)
+            approval_model_record = request.env["ir.model"].sudo().search(
+                [("model", "=", "agentic.approval.request")], limit=1
+            )
+            if not approval_model_record:
+                return json_error("cron_unavailable", "agentic.approval.request is not registered as an ir.model.", 503)
+            cron_model = request.env["ir.cron"].sudo()
+            cron = cron_model.create({
+                "name": f"Agentic module install: {approval_request.approval_reference}",
+                "model_id": approval_model_record.id,
+                "state": "code",
+                "code": "pass",
+                "user_id": SUPERUSER_ID,
+                "active": True,
+                "interval_number": 1,
+                "interval_type": "minutes",
+                "nextcall": odoo_fields.Datetime.now(),
+            })
+            # Odoo 19's ir.cron has no numbercall/doall one-shot fields; the job
+            # deactivates itself as its last statement so it never re-fires.
+            cron.write({
+                "code": (
+                    f"env['agentic.approval.request'].browse({approval_request.id})"
+                    ".action_execute_module_install()\n"
+                    f"env['ir.cron'].browse({cron.id}).write({{'active': False}})"
+                ),
+            })
+            return json_response({
+                "ok": True,
+                "status": "install_scheduled",
+                "modules": modules,
+                "gap_modules": gap_modules,
+                "already_installed": already_installed,
+                "approval_request": serialize_approval_request(approval_request, include_plan=True),
+                "scheduled_job": {"cron_id": cron.id, "cron_name": cron.name},
+                "narrative": (
+                    f"Approval {approval_request.approval_reference} is approved and execution is enabled. "
+                    "Rather than running button_immediate_install() inline (it commits the transaction and "
+                    "reloads the Odoo registry, which is risky to do inside an HTTP worker on a shared "
+                    f"database), install has been scheduled as a one-shot ir.cron job (id={cron.id}) that "
+                    "runs within seconds via Odoo's own scheduler. Poll entity_summary on ir.module.module, "
+                    "or re-read this approval_reference via approvals, to confirm status flips to consumed."
+                ),
+            }, status=202)
+
         try:
-            targets.button_immediate_install()
+            results = approval_request.action_execute_module_install()
+        except UserError as exc:
+            return json_error("module_install_failed", str(exc), 500)
         except Exception as exc:  # noqa: BLE001 - surface Odoo module install failures to the caller
             return json_error("module_install_failed", str(exc), 500)
-
-        after_states = {
-            item["name"]: item["state"]
-            for item in module_model.search_read([("name", "in", gap_modules)], fields=["name", "state"])
-        }
-        results = [
-            {"module": name, "state_before": before_states.get(name), "state_after": after_states.get(name)}
-            for name in gap_modules
-        ]
-        approval_request.action_mark_consumed(
-            execution_result_json=json.dumps({"executed_count": len(results), "modules": results}, default=str, sort_keys=True),
-        )
 
         return json_response({
             "ok": True,

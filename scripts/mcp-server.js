@@ -734,7 +734,10 @@ const TOOLS = [
       "enabled it (AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1); otherwise returns " +
       "'approved_execution_disabled' and the approval stays valid for a human to finish via the Odoo " +
       "Apps menu. Admin permission profile only — module installs change the shared database for " +
-      "every user and are not cleanly reversible.",
+      "every user and are not cleanly reversible. On the approved execution call, pass async: true to " +
+      "schedule the install as a one-shot ir.cron job (returns 'install_scheduled') instead of running " +
+      "it inline in the HTTP request — recommended, since button_immediate_install() commits the " +
+      "transaction and reloads the Odoo registry.",
     inputSchema: {
       type: "object",
       properties: {
@@ -750,6 +753,12 @@ const TOOLS = [
         approval_reference: {
           type: "string",
           description: "An AHR-... reference returned by a prior submitted_for_approval response, once approved.",
+        },
+        async: {
+          type: "boolean",
+          description:
+            "On the approved execution call, schedule the install via ir.cron instead of running it " +
+            "synchronously inline. Recommended for production use.",
         },
         requested_by: { type: "string" },
         approval_note: { type: "string" },
@@ -983,6 +992,7 @@ async function callTool(name, args) {
       const body = { modules: args.modules };
       if (args.approved !== undefined) body.approved = args.approved;
       if (args.approval_reference !== undefined) body.approval_reference = args.approval_reference;
+      if (args.async !== undefined) body.async = args.async;
       if (args.requested_by !== undefined) body.requested_by = args.requested_by;
       if (args.approval_note !== undefined) body.approval_note = args.approval_note;
       return callOdoo("/agentic/v1/module_install", body);
@@ -1022,7 +1032,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.48.0",
+        version: "19.0.1.49.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

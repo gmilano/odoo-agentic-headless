@@ -1,3 +1,4 @@
 from . import test_risk_classifier
 from . import test_nl_search
 from . import test_saas_onboarding
+from . import test_module_install_guard

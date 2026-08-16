@@ -1,6 +1,7 @@
 import json
 
-from odoo import api, fields, models
+from odoo import _, api, fields, models
+from odoo.exceptions import UserError
 
 
 class AgenticRequestLog(models.Model):
@@ -112,6 +113,53 @@ class AgenticApprovalRequest(models.Model):
         if execution_result_json is not None:
             vals["execution_result_json"] = execution_result_json
         self.write(vals)
+
+    def action_execute_module_install(self):
+        """Install the modules recorded in plan_json and mark this approval consumed.
+
+        Shared by the synchronous execution path in ``module_install`` (runs inline
+        in the HTTP request) and the async path, which schedules this same method
+        via a one-shot ``ir.cron`` job so ``button_immediate_install()`` — which
+        commits the transaction and reloads the Odoo registry — does not run inside
+        the HTTP worker thread on a shared database.
+        """
+        self.ensure_one()
+        if self.status != "approved":
+            raise UserError(_(
+                "Approval %(reference)s is not in an approved state (status=%(status)s); "
+                "refusing to install modules."
+            ) % {"reference": self.approval_reference, "status": self.status})
+
+        try:
+            plan = json.loads(self.plan_json or "{}")
+        except (ValueError, TypeError):
+            plan = {}
+        module_names = plan.get("modules") or []
+        if not module_names:
+            raise UserError(_(
+                "Approval %s has no 'modules' list recorded in plan_json."
+            ) % self.approval_reference)
+
+        module_model = self.env["ir.module.module"].sudo()
+        targets = module_model.search([("name", "in", module_names)])
+        before_states = {record.name: record.state for record in targets}
+        targets.button_immediate_install()
+        after_states = {
+            item["name"]: item["state"]
+            for item in module_model.search_read([("name", "in", module_names)], fields=["name", "state"])
+        }
+        results = [
+            {"module": name, "state_before": before_states.get(name), "state_after": after_states.get(name)}
+            for name in module_names
+        ]
+        self.action_mark_consumed(
+            execution_result_json=json.dumps(
+                {"executed_count": len(results), "modules": results},
+                default=str,
+                sort_keys=True,
+            )
+        )
+        return results
 
 
 def _render_rollback_checklist(execution_result_json):
