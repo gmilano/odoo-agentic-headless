@@ -767,6 +767,27 @@ const TOOLS = [
     },
   },
   {
+    name: "odoo_module_install_status",
+    description:
+      "Poll the status of a module install requested via odoo_module_install. Pass the AHR-... " +
+      "approval_reference it returned. Read-only, no side effects. Reports the approval request's " +
+      "status (pending_approval / approved_not_scheduled / scheduled_pending / scheduled_failed_retrying " +
+      "/ scheduled_failed_deactivated / scheduled_completed_unconfirmed / consumed / rejected / " +
+      "cancelled). When module_install was called with async: true, also surfaces the scheduled " +
+      "ir.cron job's own failure_count and first_failure_date, so a failed background install is " +
+      "visible instead of the caller waiting forever on silence.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        approval_reference: {
+          type: "string",
+          description: "The AHR-... reference returned by odoo_module_install.",
+        },
+      },
+      required: ["approval_reference"],
+    },
+  },
+  {
     name: "odoo_multi_company_readiness",
     description:
       "Read-only diagnostic: lists every res.company record, reports whether more than one is active, " +
@@ -998,6 +1019,9 @@ async function callTool(name, args) {
       return callOdoo("/agentic/v1/module_install", body);
     }
 
+    case "odoo_module_install_status":
+      return callOdoo("/agentic/v1/module_install_status", { approval_reference: args.approval_reference });
+
     case "odoo_multi_company_readiness":
       return callOdoo("/agentic/v1/multi_company_readiness", {});
 
@@ -1032,7 +1056,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.49.0",
+        version: "19.0.1.50.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

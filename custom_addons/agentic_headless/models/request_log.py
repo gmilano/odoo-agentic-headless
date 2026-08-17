@@ -63,6 +63,14 @@ class AgenticApprovalRequest(models.Model):
     approved_at = fields.Datetime(readonly=True)
     consumed_at = fields.Datetime(readonly=True)
     execution_result_json = fields.Text(readonly=True)
+    scheduled_cron_id = fields.Many2one(
+        "ir.cron",
+        readonly=True,
+        copy=False,
+        help="Set when module_install schedules this approval's execution as a one-shot ir.cron job "
+             "(async=true). Lets module_install_status report whether the cron ran, is retrying, or "
+             "failed via ir.cron's own failure_count/first_failure_date bookkeeping.",
+    )
     rollback_checklist_html = fields.Html(
         compute="_compute_rollback_checklist",
         string="Rollback Checklist",

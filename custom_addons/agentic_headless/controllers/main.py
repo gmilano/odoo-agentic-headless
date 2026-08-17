@@ -330,6 +330,22 @@ ALLOWED_OPERATIONS = [
             "since the install commits the transaction and reloads the Odoo registry."
         ),
     },
+    {
+        "name": "module_install_status",
+        "endpoint": "/agentic/v1/module_install_status",
+        "method": "GET or POST",
+        "risk": "low",
+        "effect": "read_only",
+        "executes": False,
+        "requires_approval": False,
+        "notes": (
+            "Send 'approval_reference' (an AHR-... reference from module_install). Returns the approval "
+            "request's current status plus, when module_install was called with async=true, the scheduled "
+            "ir.cron job's own active/failure_count/first_failure_date — so a caller can tell 'still "
+            "running', 'succeeded (consumed)', or 'failed and retrying/deactivated' without guessing from "
+            "silence or polling entity_summary on ir.module.module."
+        ),
+    },
 ]
 
 RISKY_OPERATIONS = [
@@ -1359,6 +1375,7 @@ class AgenticHeadlessController(http.Controller):
                     f"env['ir.cron'].browse({cron.id}).write({{'active': False}})"
                 ),
             })
+            approval_request.write({"scheduled_cron_id": cron.id})
             return json_response({
                 "ok": True,
                 "status": "install_scheduled",
@@ -1372,8 +1389,10 @@ class AgenticHeadlessController(http.Controller):
                     "Rather than running button_immediate_install() inline (it commits the transaction and "
                     "reloads the Odoo registry, which is risky to do inside an HTTP worker on a shared "
                     f"database), install has been scheduled as a one-shot ir.cron job (id={cron.id}) that "
-                    "runs within seconds via Odoo's own scheduler. Poll entity_summary on ir.module.module, "
-                    "or re-read this approval_reference via approvals, to confirm status flips to consumed."
+                    "runs within seconds via Odoo's own scheduler. Call module_install_status with this "
+                    "approval_reference to poll completion — it reports the cron's own failure_count/"
+                    "first_failure_date if the scheduled install raised an exception instead of leaving "
+                    "the caller to guess from silence."
                 ),
             }, status=202)
 
@@ -1391,6 +1410,58 @@ class AgenticHeadlessController(http.Controller):
             "already_installed": already_installed,
             "results": results,
             "approval_request": serialize_approval_request(approval_request, include_execution_result=True),
+        })
+
+    @http.route(
+        "/agentic/v1/module_install_status",
+        type="http",
+        auth="public",
+        methods=["GET", "POST"],
+        csrf=False,
+        cors="*",
+    )
+    def module_install_status(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        if not approval_queue_available():
+            return json_error("approval_queue_unavailable", "The agentic.approval.request model is not installed yet.", 503)
+
+        payload = read_json()
+        approval_reference = required_string(payload, "approval_reference")
+        if not approval_reference:
+            return json_error(
+                "missing_approval_reference",
+                "Expected 'approval_reference' (the AHR-... reference returned by module_install).",
+                400,
+            )
+
+        approval_model = request.env["agentic.approval.request"].sudo()
+        record = approval_model.search([("approval_reference", "=", approval_reference)], limit=1)
+        if not record:
+            return json_error("approval_not_found", f"No approval request found for reference {approval_reference}.", 404)
+
+        cron_payload = None
+        cron_record = record.scheduled_cron_id if record.scheduled_cron_id else None
+        if cron_record and cron_record.exists():
+            cron_payload = {
+                "cron_id": cron_record.id,
+                "cron_name": cron_record.name,
+                "active": cron_record.active,
+                "failure_count": cron_record.failure_count,
+                "first_failure_date": cron_record.first_failure_date,
+                "nextcall": cron_record.nextcall,
+            }
+
+        summary, narrative = module_install_status_summary(record, cron_payload)
+        return json_response({
+            "ok": True,
+            "approval_reference": approval_reference,
+            "status_summary": summary,
+            "approval_request": serialize_approval_request(record, include_execution_result=True),
+            "scheduled_job": cron_payload,
+            "narrative": narrative,
         })
 
     @http.route(
@@ -6151,6 +6222,62 @@ def serialize_approval_request(record, include_plan=False, include_execution_res
     if include_execution_result or record.execution_result_json:
         item["execution_result"] = parse_logged_json(record.execution_result_json)
     return item
+
+
+def module_install_status_summary(record, cron_payload):
+    """Combine an approval request's status with its scheduled ir.cron (if any).
+
+    Returns ``(status_summary, narrative)``. Exists so module_install_status can
+    tell a caller whether an async module install (scheduled via ir.cron) actually
+    ran, is still retrying, or failed — ir.cron does not surface exceptions to the
+    HTTP caller by itself, only via its own ``failure_count``/``first_failure_date``
+    bookkeeping, which a plain re-read of the approval request would miss.
+    """
+    if record.status == "consumed":
+        return "consumed", (
+            f"Approval {record.approval_reference} is consumed — the module install completed. "
+            "See execution_result for the before/after module states."
+        )
+    if record.status == "rejected":
+        return "rejected", f"Approval {record.approval_reference} was rejected; the install did not run."
+    if record.status == "cancelled":
+        return "cancelled", f"Approval {record.approval_reference} was cancelled; the install did not run."
+    if record.status == "pending":
+        return "pending_approval", (
+            f"Approval {record.approval_reference} is still pending; an Odoo operator must approve it "
+            "before the install can run."
+        )
+
+    # status == "approved"
+    if not cron_payload:
+        return "approved_not_scheduled", (
+            f"Approval {record.approval_reference} is approved but no async install has been scheduled yet "
+            "(or module_install was never called again with async=true)."
+        )
+    if cron_payload["failure_count"]:
+        if cron_payload["active"]:
+            return "scheduled_failed_retrying", (
+                f"Scheduled install job {cron_payload['cron_id']} has failed "
+                f"{cron_payload['failure_count']} time(s), first at {cron_payload['first_failure_date']}, "
+                "and is still active — Odoo's scheduler will retry it. Check server logs around that "
+                "timestamp for the underlying exception."
+            )
+        return "scheduled_failed_deactivated", (
+            f"Scheduled install job {cron_payload['cron_id']} failed repeatedly (first at "
+            f"{cron_payload['first_failure_date']}) and Odoo deactivated it after too many retries. "
+            "The module install did not complete; a human must investigate the server logs and either "
+            "reactivate the cron or install manually via the Odoo Apps menu."
+        )
+    if cron_payload["active"]:
+        return "scheduled_pending", (
+            f"Scheduled install job {cron_payload['cron_id']} has not run yet (or is running now); "
+            "poll again shortly."
+        )
+    return "scheduled_completed_unconfirmed", (
+        f"Scheduled install job {cron_payload['cron_id']} finished and deactivated itself with no recorded "
+        "failure, but the approval request is still 'approved' rather than 'consumed'. This is unexpected — "
+        "check server logs for the job around its last nextcall."
+    )
 
 
 def infer_operations_risk(operations):
