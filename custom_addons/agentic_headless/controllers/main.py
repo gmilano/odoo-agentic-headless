@@ -3657,6 +3657,10 @@ class AgenticHeadlessController(http.Controller):
         - ``since`` (optional): ISO-8601 timestamp — only events at or after this time.
         - ``until`` (optional): ISO-8601 timestamp — only events at or before this time.
         - ``include_payloads`` (optional): bool — include raw payload/response JSON in each entry.
+        - ``company_id`` / ``all_companies`` (optional): same company-scoping contract as
+          ``entity_summary``. When the resolved model carries ``company_id``, a record
+          belonging to a different company reports ``not_found`` rather than leaking its
+          audit-log timeline.
 
         Source: ``agentic.request.log``. Covers API-layer activity only (not Odoo UI changes).
         """
@@ -3691,6 +3695,24 @@ class AgenticHeadlessController(http.Controller):
             limit = 20
 
         include_payloads = bool(payload.get("include_payloads", False))
+
+        company_scope = resolve_company_scope(payload)
+        company_domain_clause = company_scope["domain_clause"]
+        entity_company_scoped = False
+        if company_domain_clause and model_exists(model_name):
+            try:
+                available_fields = request.env[model_name].sudo().fields_get(attributes=["type"])
+            except Exception:
+                available_fields = {}
+            if "company_id" in available_fields:
+                entity_company_scoped = True
+                scoped_domain = list(company_domain_clause) + [("id", "=", record_id)]
+                try:
+                    in_scope = bool(request.env[model_name].sudo().search_count(scoped_domain))
+                except Exception as exc:
+                    return json_error("company_scope_check_failed", str(exc), 500)
+                if not in_scope:
+                    return json_error("not_found", f"No {model_name} record with id={record_id}.", 404)
 
         if not model_exists("agentic.request.log") or not table_exists("agentic_request_log"):
             return json_error("audit_log_unavailable", "The agentic.request.log model is not installed yet.", 503)
@@ -3737,6 +3759,8 @@ class AgenticHeadlessController(http.Controller):
             "total_model_api_events": total_model_logs,
             "source": "agentic.request.log",
             "note": "API-layer history only. Odoo UI changes or direct DB writes are not captured here.",
+            "company_scope": company_scope["report"],
+            "company_scoped": entity_company_scoped,
         })
 
 

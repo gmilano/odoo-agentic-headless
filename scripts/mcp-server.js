@@ -484,6 +484,7 @@ const TOOLS = [
       "Returns agentic.request.log entries that reference this record — writes, reads, execute_plan runs — ordered newest-first. " +
       "Accepts the same model aliases as odoo_entity_summary. " +
       "Optional: 'limit' (default 20, max 100), 'since'/'until' ISO-8601 timestamps to narrow the window, 'include_payloads' to get raw JSON. " +
+      "Same company_id/all_companies scoping contract as odoo_entity_summary: a record belonging to a different company reports not_found. " +
       "Note: covers API-layer changes only; direct Odoo UI edits or DB changes are not in the audit log.",
     inputSchema: {
       type: "object",
@@ -514,6 +515,17 @@ const TOOLS = [
         include_payloads: {
           type: "boolean",
           description: "Include raw payload and response JSON in each timeline entry.",
+          default: false,
+        },
+        company_id: {
+          type: "integer",
+          description:
+            "Inspect the record's timeline as if scoped to a specific res.company id instead of the caller's active company. Only applies to models with a company_id field; a record belonging to a different company reports not_found.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "Set true to disable company scoping (diagnostic escape hatch; default is scoped to the active company).",
           default: false,
         },
       },
@@ -1056,7 +1068,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.50.0",
+        version: "19.0.1.51.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
