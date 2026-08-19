@@ -313,6 +313,16 @@ const TOOLS = [
           description: "Include request/response payload JSON in results",
           default: false,
         },
+        company_id: {
+          type: "integer",
+          description:
+            "Best-effort company scope: hide log entries whose payload/response references a record id that resolves to a different company (defaults to caller's active company)",
+        },
+        all_companies: {
+          type: "boolean",
+          description: "Disable company scoping and return matching logs across every company",
+          default: false,
+        },
       },
     },
   },
@@ -1068,7 +1078,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.51.0",
+        version: "19.0.1.52.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

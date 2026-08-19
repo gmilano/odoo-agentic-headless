@@ -1755,6 +1755,20 @@ class AgenticHeadlessController(http.Controller):
         cors="*",
     )
     def audit_query(self, **_kwargs):
+        """Natural-language audit log search.
+
+        POST body:
+        - ``query`` (required): free-text description of what to retrieve.
+        - ``limit`` / ``include_payloads``: as before.
+        - ``company_id`` / ``all_companies`` (optional): best-effort company
+          scoping. ``agentic.request.log`` entries are not themselves tied to
+          a company (they record API calls, not business records), so this
+          filters out entries whose payload/response references record ids
+          on a model that carries ``company_id`` and resolves to a *different*
+          company than the caller's scope. Entries with no identifiable
+          record id, or whose model has no ``company_id`` field, always pass
+          through unfiltered (fail-open — see ``company_scope.note``).
+        """
         auth_error = require_api_key()
         if auth_error:
             return auth_error
@@ -1773,8 +1787,29 @@ class AgenticHeadlessController(http.Controller):
         parsed = parse_natural_language_query(query_text)
         domain = parsed["domain"]
 
+        company_scope = resolve_company_scope(payload)
+        company_domain_clause = company_scope["domain_clause"]
+
         log_model = request.env["agentic.request.log"].sudo()
-        logs = log_model.search(domain, order="create_date desc, id desc", limit=limit)
+        total_matching = log_model.search_count(domain)
+
+        if company_domain_clause is None:
+            logs = log_model.search(domain, order="create_date desc, id desc", limit=limit)
+            company_scoped = False
+        else:
+            # Fetch a wider window and filter client-side, mirroring entity_timeline's
+            # payload/response id-matching approach — request logs don't carry a
+            # direct company_id, so scoping has to be inferred per referenced record.
+            internal_limit = min(500, max(limit * 10, limit))
+            candidates = log_model.search(domain, order="create_date desc, id desc", limit=internal_limit)
+            logs = []
+            company_scoped = True
+            company_field_cache = {}
+            for log in candidates:
+                if len(logs) >= limit:
+                    break
+                if _audit_query_log_in_company_scope(log, company_domain_clause, company_field_cache):
+                    logs.append(log)
 
         return json_response({
             "ok": True,
@@ -1784,8 +1819,16 @@ class AgenticHeadlessController(http.Controller):
             "database": getattr(request.env.cr, "dbname", None),
             "retention_policy": audit_log_retention_policy(log_model),
             "count": len(logs),
-            "total_matching": log_model.search_count(domain),
+            "total_matching": total_matching,
             "logs": [serialize_audit_log(log, include_payloads) for log in logs],
+            "company_scope": dict(company_scope["report"], **{
+                "note": (
+                    "Best-effort: only entries whose payload/response references a record id "
+                    "on a company_id-carrying model are checked; entries with no identifiable "
+                    "record id (or on models without company_id) always pass through."
+                ),
+            }),
+            "company_scoped": company_scoped,
         })
 
     @http.route(
@@ -5203,6 +5246,100 @@ _ENDPOINT_KEYWORDS = {
     "permission": "/agentic/v1/permission_profiles",
     "profiles": "/agentic/v1/permission_profiles",
 }
+
+
+def _audit_query_extract_ids(payload_data, response_data):
+    """Best-effort extraction of every record id referenced by a request log's
+    payload/response JSON. Generalizes the single-id membership checks used by
+    entity_timeline (_entity_timeline_id_in_payload/_entity_timeline_id_in_response)
+    into a set-collection pass, since audit_query has no single target id to check
+    against — it needs to know *every* id a given log entry might touch."""
+    ids = set()
+
+    def _collect(value):
+        if isinstance(value, int) and not isinstance(value, bool):
+            ids.add(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, int) and not isinstance(item, bool):
+                    ids.add(item)
+
+    if isinstance(payload_data, dict):
+        _collect(payload_data.get("id"))
+        _collect(payload_data.get("ids"))
+        for op in payload_data.get("operations") or []:
+            if isinstance(op, dict):
+                _collect(op.get("id"))
+                _collect(op.get("ids"))
+        domain = payload_data.get("domain")
+        if isinstance(domain, list):
+            for clause in domain:
+                if isinstance(clause, (list, tuple)) and len(clause) == 3 and clause[0] == "id":
+                    _collect(clause[2])
+
+    if isinstance(response_data, dict):
+        for hint in response_data.get("rollback_hints") or []:
+            if isinstance(hint, dict):
+                _collect(hint.get("created_id"))
+                _collect(hint.get("updated_ids"))
+        _collect(response_data.get("id"))
+        for rec in response_data.get("records") or []:
+            if isinstance(rec, dict):
+                _collect(rec.get("id"))
+        for res in response_data.get("results") or []:
+            if isinstance(res, dict):
+                _collect(res.get("id"))
+                _collect(res.get("ids"))
+
+    return ids
+
+
+def _audit_query_log_in_company_scope(log, company_domain_clause, company_field_cache):
+    """True if this request log entry should be visible under company_domain_clause.
+
+    Fail-open by design: a log entry is excluded only when it references at least
+    one record id, that record's model carries company_id, and every referenced id
+    that still exists resolves outside the scoped company. Anything undeterminable
+    (no model_name, model without company_id, no extractable ids, or ids that no
+    longer exist) is treated as in-scope so audit visibility of the caller's own
+    action history is never silently dropped by a best-effort heuristic.
+    """
+    model_name = log.model_name
+    if not model_name:
+        return True
+
+    if model_name not in company_field_cache:
+        has_company_field = False
+        if model_exists(model_name):
+            try:
+                has_company_field = "company_id" in request.env[model_name].sudo().fields_get(attributes=["type"])
+            except Exception:
+                has_company_field = False
+        company_field_cache[model_name] = has_company_field
+    if not company_field_cache[model_name]:
+        return True
+
+    try:
+        payload_data = json.loads(log.payload_json or "{}")
+    except (ValueError, TypeError):
+        payload_data = {}
+    try:
+        response_data = json.loads(log.response_json or "{}")
+    except (ValueError, TypeError):
+        response_data = {}
+
+    ids = _audit_query_extract_ids(payload_data, response_data)
+    if not ids:
+        return True
+
+    try:
+        in_scope_count = request.env[model_name].sudo().search_count(
+            list(company_domain_clause) + [("id", "in", list(ids))]
+        )
+    except Exception:
+        return True
+
+    return in_scope_count > 0
 
 
 def parse_natural_language_query(text):
