@@ -818,6 +818,39 @@ const TOOLS = [
       "multi-company installs get cross-company data mixed into every response today). No side effects.",
     inputSchema: { type: "object", properties: {}, required: [] },
   },
+  {
+    name: "odoo_prune_audit_logs",
+    description:
+      "Enforce the retention_policy.expired_count diagnostic already surfaced by odoo_audit_logs / " +
+      "odoo_audit_query by actually deleting agentic.request.log rows older than retention_days " +
+      "(default 90, clamped 7-3650). Without a valid approved approval_reference, creates a durable " +
+      "AHR-... approval request with the expired count and a sample of the oldest matching rows for " +
+      "operator review, and returns status 'submitted_for_approval'. Once approved, call again with the " +
+      "same retention_days, approved: true, and the approval_reference to execute the deletion — the " +
+      "cutoff is recomputed from retention_days at execution time, so rows that aged past the window " +
+      "between submission and approval are also deleted. Admin permission profile only. Deletion is " +
+      "permanent; there is no undo.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        retention_days: {
+          type: "integer",
+          description: "Delete rows older than this many days (default 90, clamped 7-3650).",
+        },
+        approved: {
+          type: "boolean",
+          description: "Set true along with approval_reference to attempt execution of an already-approved request.",
+        },
+        approval_reference: {
+          type: "string",
+          description: "An AHR-... reference returned by a prior submitted_for_approval response, once approved.",
+        },
+        requested_by: { type: "string" },
+        approval_note: { type: "string" },
+      },
+      required: [],
+    },
+  },
 ];
 
 // ── Odoo API client ───────────────────────────────────────────────────────────
@@ -1047,6 +1080,16 @@ async function callTool(name, args) {
     case "odoo_multi_company_readiness":
       return callOdoo("/agentic/v1/multi_company_readiness", {});
 
+    case "odoo_prune_audit_logs": {
+      const body = {};
+      if (args.retention_days !== undefined) body.retention_days = args.retention_days;
+      if (args.approved !== undefined) body.approved = args.approved;
+      if (args.approval_reference !== undefined) body.approval_reference = args.approval_reference;
+      if (args.requested_by !== undefined) body.requested_by = args.requested_by;
+      if (args.approval_note !== undefined) body.approval_note = args.approval_note;
+      return callOdoo("/agentic/v1/prune_audit_logs", body);
+    }
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -1078,7 +1121,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.52.0",
+        version: "19.0.1.53.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

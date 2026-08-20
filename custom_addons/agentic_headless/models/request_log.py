@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
@@ -168,6 +169,55 @@ class AgenticApprovalRequest(models.Model):
             )
         )
         return results
+
+    def action_execute_prune_audit_logs(self):
+        """Delete expired ``agentic.request.log`` rows recorded in ``plan_json``.
+
+        Shared execution method for the ``prune_audit_logs`` controller endpoint,
+        mirroring ``action_execute_module_install``'s pattern: the approval's own
+        ``plan_json`` is the source of truth for what was approved (``retention_days``),
+        and the actual cutoff timestamp is (re)computed at execution time so approving
+        a request days after it was submitted still deletes everything older than the
+        approved retention window, not a stale cutoff frozen at submission time.
+        """
+        self.ensure_one()
+        if self.status != "approved":
+            raise UserError(_(
+                "Approval %(reference)s is not in an approved state (status=%(status)s); "
+                "refusing to prune audit logs."
+            ) % {"reference": self.approval_reference, "status": self.status})
+
+        try:
+            plan = json.loads(self.plan_json or "{}")
+        except (ValueError, TypeError):
+            plan = {}
+        retention_days = plan.get("retention_days")
+        if not isinstance(retention_days, int) or retention_days <= 0:
+            raise UserError(_(
+                "Approval %s has no valid 'retention_days' recorded in plan_json."
+            ) % self.approval_reference)
+
+        log_model = self.env["agentic.request.log"].sudo()
+        cutoff = fields.Datetime.now() - timedelta(days=retention_days)
+        cutoff_string = fields.Datetime.to_string(cutoff)
+        to_delete = log_model.search([("create_date", "<", cutoff_string)])
+        deleted_count = len(to_delete)
+        deleted_ids = to_delete.ids
+        to_delete.unlink()
+
+        self.action_mark_consumed(
+            execution_result_json=json.dumps(
+                {
+                    "deleted_count": deleted_count,
+                    "deleted_ids_sample": deleted_ids[:50],
+                    "retention_days": retention_days,
+                    "cutoff": cutoff_string,
+                },
+                default=str,
+                sort_keys=True,
+            )
+        )
+        return deleted_count, cutoff_string
 
 
 def _render_rollback_checklist(execution_result_json):

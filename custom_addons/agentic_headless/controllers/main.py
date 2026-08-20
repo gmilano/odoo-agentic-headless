@@ -346,6 +346,28 @@ ALLOWED_OPERATIONS = [
             "silence or polling entity_summary on ir.module.module."
         ),
     },
+    {
+        "name": "prune_audit_logs",
+        "endpoint": "/agentic/v1/prune_audit_logs",
+        "method": "POST",
+        "risk": "high",
+        "effect": "delete_agentic_request_log_rows",
+        "executes": False,
+        "requires_approval": True,
+        "admin_only": True,
+        "notes": (
+            "Enforces the retention_policy.expired_count diagnostic already surfaced by audit_logs/"
+            "audit_query (AUDIT_LOG_RETENTION_DAYS, default 90) by actually deleting agentic.request.log "
+            "rows older than 'retention_days' (optional override, default AUDIT_LOG_RETENTION_DAYS, "
+            "clamped 7-3650). Without a valid approved 'approval_reference', creates a durable AHR-... "
+            "approval request with expired_count and a sample of the oldest matching rows for operator "
+            "review, and returns status 'submitted_for_approval'. Once approved, call again with the same "
+            "retention_days, approved=true, and the approval_reference to execute the deletion; the cutoff "
+            "timestamp is recomputed from retention_days at execution time (not frozen at submission time), "
+            "so approving later still deletes everything currently older than the window. Deletion is "
+            "permanent (no soft-delete/active field on agentic.request.log) and admin-profile-only."
+        ),
+    },
 ]
 
 RISKY_OPERATIONS = [
@@ -358,6 +380,11 @@ RISKY_OPERATIONS = [
         "name": "module_install",
         "reason": "Installing an Odoo module changes the shared database schema/feature set for every user and cannot be cleanly reversed by uninstalling.",
         "current_guardrail": "Admin-profile-only, requires a durable approved AHR-... approval reference, and execution is disabled unless the operator sets AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1.",
+    },
+    {
+        "name": "prune_audit_logs",
+        "reason": "Deleting agentic.request.log rows permanently destroys the agent's own audit trail; there is no undo.",
+        "current_guardrail": "Admin-profile-only, requires a durable approved AHR-... approval reference (with an operator-reviewable sample of the rows to be deleted), and only deletes rows older than the approved retention_days window.",
     },
     {
         "name": "write_financial_records",
@@ -1462,6 +1489,123 @@ class AgenticHeadlessController(http.Controller):
             "approval_request": serialize_approval_request(record, include_execution_result=True),
             "scheduled_job": cron_payload,
             "narrative": narrative,
+        })
+
+    @http.route(
+        "/agentic/v1/prune_audit_logs",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def prune_audit_logs(self, **_kwargs):
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+
+        profile_error = enforce_profile("prune_audit_logs")
+        if profile_error:
+            return profile_error
+
+        if not model_exists("agentic.request.log") or not table_exists("agentic_request_log"):
+            return json_error("audit_log_unavailable", "The agentic.request.log model is not installed yet.", 503)
+
+        payload = read_json()
+        retention_days = bounded_retention_days(payload.get("retention_days"))
+
+        log_model = request.env["agentic.request.log"].sudo()
+        cutoff = odoo_fields.Datetime.now() - timedelta(days=retention_days)
+        cutoff_string = odoo_fields.Datetime.to_string(cutoff)
+        expired_domain = [("create_date", "<", cutoff_string)]
+        expired_count = log_model.search_count(expired_domain)
+
+        if expired_count == 0:
+            return json_response({
+                "ok": True,
+                "status": "nothing_to_prune",
+                "retention_days": retention_days,
+                "cutoff": cutoff_string,
+                "expired_count": 0,
+                "narrative": f"No agentic.request.log rows are older than {retention_days} day(s); nothing to prune.",
+            })
+
+        risk_summary = (
+            "Deleting agentic.request.log rows permanently destroys the agent's own audit trail; there is no "
+            "undo. Treated as high risk and gated behind a durable approval, admin-profile-only."
+        )
+        synthetic_operations = [{"operation": "prune_audit_logs", "payload": {"retention_days": retention_days}}]
+
+        approved = optional_bool(payload.get("approved"))
+        approval_reference = required_string(payload, "approval_reference")
+
+        if approved is not True or not is_durable_approval_reference(approval_reference):
+            if not approval_queue_available():
+                return json_error(
+                    "approval_queue_unavailable",
+                    "The approval queue is not installed; cannot gate audit log pruning.",
+                    503,
+                )
+            sample = log_model.search_read(
+                expired_domain,
+                fields=["id", "name", "endpoint", "operation", "ok", "create_date"],
+                order="create_date asc",
+                limit=10,
+            )
+            approval_model = request.env["agentic.approval.request"].sudo()
+            record = approval_model.create({
+                "name": f"Approval: prune audit logs older than {retention_days}d"[:80],
+                "goal": f"Delete agentic.request.log rows older than {retention_days} day(s) (cutoff {cutoff_string})",
+                "risk": "high",
+                "requested_by": required_string(payload, "requested_by") or "agentic-api",
+                "plan_json": json.dumps({
+                    "intent": "prune_audit_logs",
+                    "title": f"Prune audit logs older than {retention_days} day(s)",
+                    "retention_days": retention_days,
+                    "expired_count_at_submission": expired_count,
+                    "cutoff_at_submission": cutoff_string,
+                }, default=str, sort_keys=True),
+                "normalized_operations_json": json.dumps(synthetic_operations, default=str, sort_keys=True),
+                "approval_note": required_string(payload, "approval_note") or risk_summary,
+            })
+            return json_response({
+                "ok": True,
+                "status": "submitted_for_approval",
+                "retention_days": retention_days,
+                "cutoff": cutoff_string,
+                "expired_count": expired_count,
+                "sample": sample,
+                "risk_classification": {"risk": "high", "summary": risk_summary},
+                "approval_request": serialize_approval_request(record, include_plan=True),
+                "execution_contract": {
+                    "confirm_endpoint": "/agentic/v1/prune_audit_logs",
+                    "approval_reference": record.approval_reference,
+                    "next_step": (
+                        "An Odoo operator must approve this request (backend or /agentic/ui/approvals), then call "
+                        "prune_audit_logs again with the same retention_days, approved=true, and this "
+                        "approval_reference. The cutoff is recomputed from retention_days at execution time, so "
+                        "rows created between submission and approval that have since aged past the window are "
+                        "also deleted."
+                    ),
+                },
+            }, status=201)
+
+        approval_request = validate_approval_reference(approval_reference, synthetic_operations)
+        if isinstance(approval_request, Response):
+            return approval_request
+
+        deleted_count, cutoff_string_exec = approval_request.action_execute_prune_audit_logs()
+        return json_response({
+            "ok": True,
+            "status": "pruned",
+            "retention_days": retention_days,
+            "cutoff": cutoff_string_exec,
+            "deleted_count": deleted_count,
+            "approval_reference": approval_request.approval_reference,
+            "narrative": (
+                f"Deleted {deleted_count} agentic.request.log row(s) older than {retention_days} day(s) "
+                f"(cutoff {cutoff_string_exec}) under approval {approval_request.approval_reference}."
+            ),
         })
 
     @http.route(
@@ -6280,8 +6424,19 @@ def audit_log_retention_policy(log_model):
         "retention_days": AUDIT_LOG_RETENTION_DAYS,
         "cutoff": cutoff_string,
         "expired_count": expired_count,
-        "control": "Review expired_count here before adding a scheduled pruning job or explicit prune endpoint.",
+        "control": "Review expired_count via prune_audit_logs (admin-only, approval-gated) to actually delete expired rows.",
     }
+
+
+MIN_PRUNE_RETENTION_DAYS = 7
+MAX_PRUNE_RETENTION_DAYS = 3650
+
+
+def bounded_retention_days(value):
+    parsed = optional_int(value)
+    if parsed is None:
+        parsed = AUDIT_LOG_RETENTION_DAYS
+    return max(MIN_PRUNE_RETENTION_DAYS, min(parsed, MAX_PRUNE_RETENTION_DAYS))
 
 
 def serialize_audit_log(log, include_payloads):
