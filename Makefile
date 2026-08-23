@@ -1,14 +1,15 @@
-.PHONY: help up down ps logs syntax test smoke
+.PHONY: help up down ps logs syntax sync-check test smoke
 
 help:
 	@echo "Targets:"
-	@echo "  make up      - start Odoo + Postgres via scripts/dev-compose"
-	@echo "  make down    - stop containers"
-	@echo "  make ps      - show container status"
-	@echo "  make logs    - tail odoo container logs"
-	@echo "  make syntax  - py_compile the agentic_headless addon"
-	@echo "  make test    - run native Odoo test suite (agentic_headless tag) in the running container"
-	@echo "  make smoke   - curl the health endpoint"
+	@echo "  make up          - start Odoo + Postgres via scripts/dev-compose"
+	@echo "  make down        - stop containers"
+	@echo "  make ps          - show container status"
+	@echo "  make logs        - tail odoo container logs"
+	@echo "  make syntax      - py_compile the agentic_headless addon"
+	@echo "  make sync-check  - verify ALLOWED_OPERATIONS and MCP tool list are in sync"
+	@echo "  make test        - run native Odoo test suite (agentic_headless tag) in the running container"
+	@echo "  make smoke       - curl the health endpoint"
 
 up:
 	scripts/dev-compose up -d
@@ -25,7 +26,10 @@ logs:
 syntax:
 	python3 -m py_compile $(shell find custom_addons/agentic_headless -name '*.py')
 
-test: syntax
+sync-check:
+	python3 scripts/check-endpoint-sync.py
+
+test: syntax sync-check
 	scripts/run-tests
 
 smoke:
