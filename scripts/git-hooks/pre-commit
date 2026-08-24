@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Fast pre-commit gate: syntax + ALLOWED_OPERATIONS/MCP tool sync check.
+# Installed via `make install-hooks`. Skips container-dependent `make test`
+# (native Odoo suite) since Docker may not be running at commit time.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+echo "pre-commit: py_compile agentic_headless ..."
+python3 -m py_compile $(find custom_addons/agentic_headless -name '*.py')
+
+echo "pre-commit: endpoint/MCP tool sync check ..."
+python3 scripts/check-endpoint-sync.py
+
+echo "pre-commit: OK"

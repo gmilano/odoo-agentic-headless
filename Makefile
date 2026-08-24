@@ -1,15 +1,16 @@
-.PHONY: help up down ps logs syntax sync-check test smoke
+.PHONY: help up down ps logs syntax sync-check test smoke install-hooks
 
 help:
 	@echo "Targets:"
-	@echo "  make up          - start Odoo + Postgres via scripts/dev-compose"
-	@echo "  make down        - stop containers"
-	@echo "  make ps          - show container status"
-	@echo "  make logs        - tail odoo container logs"
-	@echo "  make syntax      - py_compile the agentic_headless addon"
-	@echo "  make sync-check  - verify ALLOWED_OPERATIONS and MCP tool list are in sync"
-	@echo "  make test        - run native Odoo test suite (agentic_headless tag) in the running container"
-	@echo "  make smoke       - curl the health endpoint"
+	@echo "  make up            - start Odoo + Postgres via scripts/dev-compose"
+	@echo "  make down          - stop containers"
+	@echo "  make ps            - show container status"
+	@echo "  make logs          - tail odoo container logs"
+	@echo "  make syntax        - py_compile the agentic_headless addon"
+	@echo "  make sync-check    - verify ALLOWED_OPERATIONS and MCP tool list are in sync"
+	@echo "  make test          - run native Odoo test suite (agentic_headless tag) in the running container"
+	@echo "  make smoke         - curl the health endpoint"
+	@echo "  make install-hooks - install the git pre-commit hook (syntax + sync-check)"
 
 up:
 	scripts/dev-compose up -d
@@ -34,3 +35,8 @@ test: syntax sync-check
 
 smoke:
 	curl -sf http://localhost:8069/agentic/v1/health && echo
+
+install-hooks:
+	cp scripts/git-hooks/pre-commit .git/hooks/pre-commit
+	chmod +x .git/hooks/pre-commit
+	@echo "installed .git/hooks/pre-commit (runs: make syntax && make sync-check)"
