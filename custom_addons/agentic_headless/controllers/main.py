@@ -2369,7 +2369,9 @@ class AgenticHeadlessController(http.Controller):
         if len(operations) > 10:
             return json_error("too_many_operations", "execute_plan accepts at most 10 operations per request.", 400)
 
-        normalized, validation_error = normalize_execution_operations(operations)
+        normalized, validation_error = normalize_execution_operations(
+            operations, plan_all_companies=optional_bool(payload.get("all_companies"))
+        )
         if validation_error:
             return validation_error
 
@@ -2477,6 +2479,7 @@ class AgenticHeadlessController(http.Controller):
         if not isinstance(values, dict):
             return json_error("invalid_values", "Expected object field 'values'.", 400)
 
+        values = apply_create_company_default(model, values)
         record = model.create(values)
         return json_response({
             "ok": True,
@@ -2514,6 +2517,15 @@ class AgenticHeadlessController(http.Controller):
             return json_error("invalid_values", "Expected object field 'values'.", 400)
 
         records = model.browse(ids).exists()
+        if not optional_bool(payload.get("all_companies")):
+            blocked = foreign_company_records(model, records)
+            if blocked:
+                return json_error(
+                    "cross_company_write_blocked",
+                    f"Refusing to write {len(blocked)} record(s) belonging to a different company than the "
+                    "caller's active company. Pass all_companies=true to override.",
+                    403,
+                )
         records.write(values)
         return json_response({
             "ok": True,
@@ -4557,6 +4569,40 @@ def resolve_company_scope(payload):
     }
 
 
+def apply_create_company_default(model, values):
+    """Default `company_id` on create to the caller's active company when the
+    model is company-scoped and the caller did not specify one.
+
+    AH-0153: write-path counterpart to `resolve_company_scope` (read-path).
+    Without this, `create`/`execute_plan` writes land on
+    `request.env.company` implicitly via ORM defaults, which is correct for
+    the caller's own company but silently wrong once a request is issued
+    on behalf of, or inspecting, a different company. Making the default
+    explicit here keeps the response honest about which company a record
+    was created in.
+    """
+    if "company_id" in model._fields and not values.get("company_id") and model_exists("res.company"):
+        active_company_id = request.env.company.id
+        if active_company_id:
+            values = dict(values)
+            values.setdefault("company_id", active_company_id)
+    return values
+
+
+def foreign_company_records(model, records):
+    """Return the subset of `records` that belong to a company other than
+    the caller's active company. Records with `company_id=False` are shared
+    across companies (mirrors the `resolve_company_scope` convention) and are
+    never considered foreign.
+    """
+    if "company_id" not in model._fields or not model_exists("res.company"):
+        return model.browse()
+    active_company_id = request.env.company.id
+    if not active_company_id:
+        return model.browse()
+    return records.filtered(lambda record: record.company_id and record.company_id.id != active_company_id)
+
+
 def company_currency_name():
     if not model_exists("res.company"):
         return None
@@ -6483,7 +6529,8 @@ def approval_request_plan_and_ops(payload):
     if len(operations) > 10:
         return None, None, json_error("too_many_operations", "Approval requests accept at most 10 operations.", 400)
 
-    normalized, validation_error = normalize_execution_operations(operations)
+    plan_all_companies = optional_bool(plan.get("all_companies")) or optional_bool(payload.get("all_companies"))
+    normalized, validation_error = normalize_execution_operations(operations, plan_all_companies=plan_all_companies)
     if validation_error:
         return None, None, validation_error
 
@@ -6881,7 +6928,7 @@ class ExecutionPlanError(Exception):
         self.status = status
 
 
-def normalize_execution_operations(operations):
+def normalize_execution_operations(operations, plan_all_companies=False):
     normalized = []
     for index, operation in enumerate(operations):
         if not isinstance(operation, dict):
@@ -6923,6 +6970,7 @@ def normalize_execution_operations(operations):
             "model": model_name,
             "payload": payload,
             "purpose": operation.get("purpose"),
+            "all_companies": plan_all_companies or optional_bool(operation.get("all_companies")),
         })
     return normalized, None
 
@@ -6975,6 +7023,7 @@ def execute_operation(operation):
         values = payload.get("values")
         if not isinstance(values, dict):
             raise ExecutionPlanError("invalid_values", f"Operation {operation['index']} expected object field 'values'.")
+        values = apply_create_company_default(model, values)
         record = model.create(values)
         return {
             "index": operation["index"],
@@ -6993,6 +7042,16 @@ def execute_operation(operation):
         if not isinstance(values, dict):
             raise ExecutionPlanError("invalid_values", f"Operation {operation['index']} expected object field 'values'.")
         records = model.browse(ids).exists()
+        if not operation.get("all_companies"):
+            blocked = foreign_company_records(model, records)
+            if blocked:
+                raise ExecutionPlanError(
+                    "cross_company_write_blocked",
+                    f"Operation {operation['index']} refuses to write {len(blocked)} record(s) belonging to a "
+                    "different company than the caller's active company. Pass all_companies=true (per-operation "
+                    "or plan-level) to override.",
+                    403,
+                )
         previous_values = previous_field_values(records, values)
         records.write(values)
         return {
