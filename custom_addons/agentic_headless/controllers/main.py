@@ -2566,6 +2566,33 @@ class AgenticHeadlessController(http.Controller):
         if not isinstance(args, list) or not isinstance(kwargs, dict):
             return json_error("invalid_call", "Expected 'args' list and 'kwargs' object.", 400)
 
+        # AH-0153 follow-up: `call` had no company guard at all. Unlike
+        # create/write, `call` has no dedicated `ids` field — the Odoo
+        # convention for arbitrary method calls is that the first positional
+        # arg is the id list the method operates on (e.g. action methods
+        # invoked from a wizard: `model.method(ids, ...)`). When that
+        # convention is detected, apply the same cross-company block used by
+        # `write`/`execute_plan`, so an agent cannot use `call` as a
+        # back door around company scoping. Methods that don't follow this
+        # convention (e.g. no positional args, or a non-id first arg) are
+        # left untouched — this is a best-effort guard, not a guarantee.
+        if (
+            not optional_bool(payload.get("all_companies"))
+            and args
+            and isinstance(args[0], list)
+            and args[0]
+            and all(isinstance(item, int) for item in args[0])
+        ):
+            candidate_records = model.browse(args[0]).exists()
+            blocked = foreign_company_records(model, candidate_records)
+            if blocked:
+                return json_error(
+                    "cross_company_write_blocked",
+                    f"Refusing to call '{method}' with {len(blocked)} id(s) belonging to a different "
+                    "company than the caller's active company. Pass all_companies=true to override.",
+                    403,
+                )
+
         result = getattr(model, method)(*args, **kwargs)
         return json_response({
             "ok": True,
