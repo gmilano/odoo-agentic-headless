@@ -2576,24 +2576,43 @@ class AgenticHeadlessController(http.Controller):
         # back door around company scoping. Methods that don't follow this
         # convention (e.g. no positional args, or a non-id first arg) are
         # left untouched — this is a best-effort guard, not a guarantee.
-        if (
-            not optional_bool(payload.get("all_companies"))
-            and args
-            and isinstance(args[0], list)
-            and args[0]
+        #
+        # AH-0155 (follow-up from AH-0154's live smoke test): when this id-list
+        # convention is detected, also `.browse()` the ids into `model` before
+        # invoking, and drop them from the positional args passed to the
+        # method. Previously `getattr(model, method)(*args, **kwargs)` always
+        # called the method on an unbound, always-empty recordset and passed
+        # the id list itself as a plain positional arg — so instance methods
+        # like `write`/`unlink`, which expect `self` to already be bound to
+        # specific records and take at most one extra positional arg, raised
+        # `TypeError: ...write() takes 2 positional arguments but 3 were
+        # given`. Binding the ids into `model` first makes those calls behave
+        # like real Odoo ORM calls, and means the company guard above now
+        # gates a call that actually succeeds, not one that would have failed
+        # with TypeError regardless.
+        call_model = model
+        call_args = args
+        ids_arg = (
+            args[0]
+            if args and isinstance(args[0], list) and args[0]
             and all(isinstance(item, int) for item in args[0])
-        ):
-            candidate_records = model.browse(args[0]).exists()
-            blocked = foreign_company_records(model, candidate_records)
-            if blocked:
-                return json_error(
-                    "cross_company_write_blocked",
-                    f"Refusing to call '{method}' with {len(blocked)} id(s) belonging to a different "
-                    "company than the caller's active company. Pass all_companies=true to override.",
-                    403,
-                )
+            else None
+        )
+        if ids_arg is not None:
+            call_model = model.browse(ids_arg)
+            call_args = args[1:]
 
-        result = getattr(model, method)(*args, **kwargs)
+            if not optional_bool(payload.get("all_companies")):
+                blocked = foreign_company_records(model, call_model.exists())
+                if blocked:
+                    return json_error(
+                        "cross_company_write_blocked",
+                        f"Refusing to call '{method}' with {len(blocked)} id(s) belonging to a different "
+                        "company than the caller's active company. Pass all_companies=true to override.",
+                        403,
+                    )
+
+        result = getattr(call_model, method)(*call_args, **kwargs)
         return json_response({
             "ok": True,
             "result": jsonable(result),
