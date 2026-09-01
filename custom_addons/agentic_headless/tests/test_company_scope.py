@@ -5,6 +5,7 @@ from odoo.tests.common import TransactionCase, tagged
 from odoo.addons.agentic_headless.controllers import main as agentic_main
 from odoo.addons.agentic_headless.controllers.main import (
     apply_create_company_default,
+    company_scope_check,
     foreign_company_records,
     resolve_company_scope,
 )
@@ -146,3 +147,39 @@ class TestForeignCompanyRecords(_CompanyScopeTestCase):
         countries = model.search([], limit=2)
         foreign = foreign_company_records(model, countries)
         self.assertEqual(len(foreign), 0)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestCompanyScopeCheck(_CompanyScopeTestCase):
+    """Native coverage for company_scope_check(), the multi_company_readiness
+    (AH-0138) probe that reports whether a given model exists and carries a
+    company_id field. Previously only exercised indirectly via live HTTP
+    smoke of /agentic/v1/multi_company_readiness in daily-loop notes.
+    """
+
+    def test_company_scoped_model_reports_has_company_id(self):
+        result = company_scope_check("res.partner", "Contacts")
+        self.assertEqual(result, {
+            "model": "res.partner",
+            "domain": "Contacts",
+            "available": True,
+            "has_company_id": True,
+        })
+
+    def test_model_without_company_id_field(self):
+        result = company_scope_check("res.country", "Geography")
+        self.assertEqual(result, {
+            "model": "res.country",
+            "domain": "Geography",
+            "available": True,
+            "has_company_id": False,
+        })
+
+    def test_unknown_model_reports_unavailable(self):
+        result = company_scope_check("no.such.model", "Nowhere")
+        self.assertEqual(result, {
+            "model": "no.such.model",
+            "domain": "Nowhere",
+            "available": False,
+            "has_company_id": None,
+        })
