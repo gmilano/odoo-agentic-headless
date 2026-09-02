@@ -1,3 +1,5 @@
+import json
+
 from unittest.mock import patch
 
 from odoo.tests.common import TransactionCase, tagged
@@ -48,12 +50,14 @@ class TestResolveCompanyScope(_CompanyScopeTestCase):
     def test_all_companies_true_bypasses_scope(self):
         scope = resolve_company_scope({"all_companies": True})
         self.assertIsNone(scope["domain_clause"])
+        self.assertIsNone(scope["error"])
         self.assertFalse(scope["report"]["scoped"])
         self.assertIsNone(scope["report"]["company_id"])
         self.assertEqual(scope["report"]["reason"], "all_companies=true requested")
 
     def test_no_payload_defaults_to_caller_active_company(self):
         scope = resolve_company_scope({})
+        self.assertIsNone(scope["error"])
         self.assertTrue(scope["report"]["scoped"])
         self.assertEqual(scope["report"]["company_id"], self.active_company.id)
         self.assertFalse(scope["report"]["requested"])
@@ -64,6 +68,7 @@ class TestResolveCompanyScope(_CompanyScopeTestCase):
 
     def test_explicit_company_id_overrides_active_company(self):
         scope = resolve_company_scope({"company_id": self.other_company.id})
+        self.assertIsNone(scope["error"])
         self.assertTrue(scope["report"]["scoped"])
         self.assertEqual(scope["report"]["company_id"], self.other_company.id)
         self.assertTrue(scope["report"]["requested"])
@@ -71,6 +76,81 @@ class TestResolveCompanyScope(_CompanyScopeTestCase):
             scope["domain_clause"],
             ["|", ("company_id", "=", False), ("company_id", "=", self.other_company.id)],
         )
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestResolveCompanyScopeValidation(_CompanyScopeTestCase):
+    """AH-0158: an explicitly requested company_id used to be trusted verbatim,
+    so an unknown or malformed id produced a well-formed domain clause matching
+    only company-shared records — an authoritative-looking, mostly-empty
+    comprehension payload claiming `scoped: true, company_id: 999` instead of
+    an error. These tests pin the validation that now rejects it.
+    """
+
+    def _error_body(self, scope):
+        """Decode the werkzeug Response that resolve_company_scope returns in
+        its `error` slot (built by json_error/json_response)."""
+        response = scope["error"]
+        self.assertIsNotNone(response)
+        return response.status_code, json.loads(response.get_data(as_text=True))
+
+    def _unused_company_id(self):
+        highest = self.env["res.company"].sudo().search([], order="id desc", limit=1)
+        return (highest.id or 0) + 1000
+
+    def test_unknown_company_id_is_rejected(self):
+        unknown_id = self._unused_company_id()
+        scope = resolve_company_scope({"company_id": unknown_id})
+        status, body = self._error_body(scope)
+        self.assertEqual(status, 404)
+        self.assertEqual(body["error"]["code"], "unknown_company")
+        self.assertIsNone(scope["domain_clause"])
+        self.assertFalse(scope["report"]["scoped"])
+        self.assertIsNone(scope["report"]["company_id"])
+        self.assertEqual(scope["report"]["requested_company_id"], unknown_id)
+
+    def test_non_numeric_company_id_is_rejected(self):
+        scope = resolve_company_scope({"company_id": "not-a-company"})
+        status, body = self._error_body(scope)
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "invalid_company_id")
+        self.assertIsNone(scope["domain_clause"])
+        self.assertEqual(scope["report"]["requested_company_id"], "not-a-company")
+
+    def test_zero_and_negative_company_id_are_rejected(self):
+        for bad_id in (0, -1):
+            with self.subTest(company_id=bad_id):
+                scope = resolve_company_scope({"company_id": bad_id})
+                status, body = self._error_body(scope)
+                self.assertEqual(status, 400)
+                self.assertEqual(body["error"]["code"], "invalid_company_id")
+                self.assertIsNone(scope["domain_clause"])
+
+    def test_numeric_string_company_id_is_accepted(self):
+        # optional_int() already coerced these; validation must not regress
+        # callers that pass company_id as a query-string value.
+        scope = resolve_company_scope({"company_id": str(self.other_company.id)})
+        self.assertIsNone(scope["error"])
+        self.assertEqual(scope["report"]["company_id"], self.other_company.id)
+
+    def test_empty_and_false_company_id_fall_back_to_active_company(self):
+        # `company_id: false` / "" mean "unspecified", not "invalid": callers
+        # (and MCP clients that always send the key) must keep defaulting to
+        # the caller's active company rather than getting a 400.
+        for unspecified in (None, "", False):
+            with self.subTest(company_id=unspecified):
+                scope = resolve_company_scope({"company_id": unspecified})
+                self.assertIsNone(scope["error"])
+                self.assertTrue(scope["report"]["scoped"])
+                self.assertEqual(scope["report"]["company_id"], self.active_company.id)
+
+    def test_all_companies_short_circuits_before_validation(self):
+        # all_companies=true opts out of scoping entirely, so a stale/garbage
+        # company_id riding along in the same payload must not 400 the call.
+        scope = resolve_company_scope({"all_companies": True, "company_id": "garbage"})
+        self.assertIsNone(scope["error"])
+        self.assertIsNone(scope["domain_clause"])
+        self.assertFalse(scope["report"]["scoped"])
 
 
 @tagged("agentic_headless", "post_install", "-at_install")

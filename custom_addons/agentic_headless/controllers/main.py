@@ -1001,6 +1001,8 @@ class AgenticHeadlessController(http.Controller):
         sample_limit = min(bounded_limit(payload.get("sample_limit", SNAPSHOT_SAMPLE_LIMIT)), 10)
         modules = installed_modules()
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         surface = [
             model_snapshot(model, domain, fields, sample_limit, company_scope["domain_clause"])
             for model, domain, fields in ERP_MODEL_CATALOG
@@ -1039,6 +1041,8 @@ class AgenticHeadlessController(http.Controller):
         since_days = bounded_days(payload.get("since_days", 7))
         since = odoo_fields.Datetime.now() - timedelta(days=since_days)
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
 
         model_results = [
             normalized_model_events(
@@ -1688,6 +1692,8 @@ class AgenticHeadlessController(http.Controller):
         limit = min(bounded_limit(payload.get("limit", 20)), 50)
         currency = company_currency_name()
         scope = resolve_company_scope(payload)
+        if scope["error"]:
+            return scope["error"]
         company_domain_clause = scope["domain_clause"]
         cockpit = {
             "revenue": cockpit_revenue(limit, currency, company_domain_clause),
@@ -1932,6 +1938,8 @@ class AgenticHeadlessController(http.Controller):
         domain = parsed["domain"]
 
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         company_domain_clause = company_scope["domain_clause"]
 
         log_model = request.env["agentic.request.log"].sudo()
@@ -2661,6 +2669,8 @@ class AgenticHeadlessController(http.Controller):
         now_dt = odoo_fields.Datetime.now()
         next_since = odoo_fields.Datetime.to_string(now_dt)
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
 
         # ── Capabilities summary ────────────────────────────────────────────────
         modules = installed_modules()
@@ -2774,6 +2784,8 @@ class AgenticHeadlessController(http.Controller):
         since_dt = now_dt - timedelta(days=period_days)
         as_of = odoo_fields.Datetime.to_string(now_dt)
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         company_domain_clause = company_scope["domain_clause"]
 
         # ── Cockpit metrics (reuse existing helpers) ────────────────────────────
@@ -2928,6 +2940,8 @@ class AgenticHeadlessController(http.Controller):
         entity = parsed["entity"]
         model_name = entity["model"]
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         company_domain_clause = company_scope["domain_clause"]
 
         if not model_exists(model_name):
@@ -3056,6 +3070,8 @@ class AgenticHeadlessController(http.Controller):
                 fields_to_fetch.append(auto)
 
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         company_domain_clause = company_scope["domain_clause"]
         entity_company_scoped = bool(company_domain_clause) and "company_id" in available_fields
         read_domain = [("id", "=", record_id)]
@@ -3161,6 +3177,8 @@ class AgenticHeadlessController(http.Controller):
             extra_fields = []
 
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         company_domain_clause = company_scope["domain_clause"]
 
         results = []
@@ -3384,6 +3402,8 @@ class AgenticHeadlessController(http.Controller):
             max_approvals = 3
 
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         company_domain_clause = company_scope["domain_clause"]
 
         # ── Capabilities summary ─────────────────────────────────────────────────
@@ -3942,6 +3962,8 @@ class AgenticHeadlessController(http.Controller):
         include_payloads = bool(payload.get("include_payloads", False))
 
         company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
         company_domain_clause = company_scope["domain_clause"]
         entity_company_scoped = False
         if company_domain_clause and model_exists(model_name):
@@ -4578,6 +4600,7 @@ def resolve_company_scope(payload):
     if payload.get("all_companies"):
         return {
             "domain_clause": None,
+            "error": None,
             "report": {
                 "scoped": False,
                 "company_id": None,
@@ -4585,7 +4608,48 @@ def resolve_company_scope(payload):
             },
         }
 
-    requested_company_id = optional_int(payload.get("company_id"))
+    # AH-0158: an explicitly requested company_id used to be trusted verbatim.
+    # A garbage or unknown id produced a perfectly well-formed domain clause
+    # (`company_id in (False, 999)`) that matched only company-shared records,
+    # so the caller got an authoritative-looking, mostly-empty comprehension
+    # payload reporting `scoped: true, company_id: 999` instead of an error.
+    # Validate here, once, rather than in each of the eleven call sites.
+    raw_company_id = payload.get("company_id")
+    requested_explicitly = raw_company_id not in (None, "") and raw_company_id is not False
+    requested_company_id = optional_int(raw_company_id)
+    if requested_explicitly and (requested_company_id is None or requested_company_id <= 0):
+        return {
+            "domain_clause": None,
+            "error": json_error(
+                "invalid_company_id",
+                f"company_id must be a positive integer, got {raw_company_id!r}.",
+                400,
+            ),
+            "report": {
+                "scoped": False,
+                "company_id": None,
+                "requested_company_id": raw_company_id,
+                "reason": "invalid company_id requested",
+            },
+        }
+
+    if requested_company_id and model_exists("res.company"):
+        if not request.env["res.company"].sudo().browse(requested_company_id).exists():
+            return {
+                "domain_clause": None,
+                "error": json_error(
+                    "unknown_company",
+                    f"No res.company record with id {requested_company_id} exists.",
+                    404,
+                ),
+                "report": {
+                    "scoped": False,
+                    "company_id": None,
+                    "requested_company_id": requested_company_id,
+                    "reason": "unknown company_id requested",
+                },
+            }
+
     company_id = requested_company_id
     if not company_id and model_exists("res.company"):
         company_id = request.env.company.id
@@ -4593,6 +4657,7 @@ def resolve_company_scope(payload):
     if not company_id:
         return {
             "domain_clause": None,
+            "error": None,
             "report": {
                 "scoped": False,
                 "company_id": None,
@@ -4607,6 +4672,7 @@ def resolve_company_scope(payload):
     # dropped from 4 to 1 without the "|" clause below).
     return {
         "domain_clause": ["|", ("company_id", "=", False), ("company_id", "=", company_id)],
+        "error": None,
         "report": {
             "scoped": True,
             "company_id": company_id,
