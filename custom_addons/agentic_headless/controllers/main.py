@@ -4692,6 +4692,16 @@ def apply_create_company_default(model, values):
     on behalf of, or inspecting, a different company. Making the default
     explicit here keeps the response honest about which company a record
     was created in.
+
+    AH-0159: unlike `resolve_company_scope`, this takes no top-level
+    `company_id` override. That is intentional, not an oversight flagged by
+    AH-0158 as still open — a caller that wants to create in a specific
+    company already has the correct lever: set `values["company_id"]`
+    directly (see `test_does_not_override_explicit_company_id`), the same
+    way any other Odoo field is targeted on create. A second, parallel
+    `payload["company_id"]` override here would just be a second way to say
+    the same thing, with the confusing failure mode of two disagreeing
+    company hints in one request.
     """
     if "company_id" in model._fields and not values.get("company_id") and model_exists("res.company"):
         active_company_id = request.env.company.id
@@ -4706,6 +4716,19 @@ def foreign_company_records(model, records):
     the caller's active company. Records with `company_id=False` are shared
     across companies (mirrors the `resolve_company_scope` convention) and are
     never considered foreign.
+
+    AH-0159: this always checks against `request.env.company.id`, never a
+    request-supplied `company_id`, unlike the read-side `resolve_company_scope`.
+    That asymmetry is intentional: on reads, `company_id` narrows which
+    company's data to *summarize* — a low-risk convenience. On writes, the
+    guard this function backs (`/write`, `/call`, `execute_plan`) is an
+    authorization boundary that stops a caller from touching another
+    company's records by accident. Accepting a JSON `company_id` here would
+    let any caller relabel "my company" per-request and write across
+    companies with no additional review — the existing `all_companies=true`
+    escape hatch already covers the legitimate cross-company case, and it is
+    an explicit, auditable, all-or-nothing opt-in rather than a silent
+    per-request identity swap.
     """
     if "company_id" not in model._fields or not model_exists("res.company"):
         return model.browse()

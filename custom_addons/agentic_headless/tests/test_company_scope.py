@@ -186,6 +186,19 @@ class TestApplyCreateCompanyDefault(_CompanyScopeTestCase):
         values = apply_create_company_default(model, {"name": "AH-0156 Nowhere"})
         self.assertNotIn("company_id", values)
 
+    def test_ignores_unrelated_payload_dict_with_company_id_key(self):
+        # AH-0159: apply_create_company_default only ever takes (model, values)
+        # -- there is no separate top-level `payload["company_id"]` override,
+        # by design (see the docstring). Passing a values dict that happens to
+        # carry a sibling "payload" key must not be mistaken for one; only a
+        # literal `values["company_id"]` should ever win.
+        model = self.env["res.partner"].sudo()
+        values = apply_create_company_default(
+            model,
+            {"name": "AH-0159 partner", "payload": {"company_id": self.other_company.id}},
+        )
+        self.assertEqual(values.get("company_id"), self.active_company.id)
+
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestForeignCompanyRecords(_CompanyScopeTestCase):
