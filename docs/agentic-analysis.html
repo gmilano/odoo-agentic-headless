@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Odoo Agentic Headless — Análisis</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --card: #171a21;
+    --text: #e8eaed;
+    --muted: #9aa0aa;
+    --accent: #5b8def;
+    --good: #3fb27f;
+    --warn: #e0a83e;
+    --bad: #e05a5a;
+    --border: #2a2e38;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 48px 32px 80px; }
+  .eyebrow {
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  h1 { font-size: 30px; margin: 8px 0 4px; letter-spacing: -0.01em; }
+  .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 36px; }
+  .badges { display: flex; gap: 10px; margin-bottom: 40px; flex-wrap: wrap; }
+  .badge {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .badge b { color: var(--text); }
+  section { margin-bottom: 36px; }
+  h2 {
+    font-size: 15px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+  }
+  p { color: var(--text); font-size: 15.5px; margin: 0 0 12px; }
+  ul { margin: 0; padding-left: 20px; }
+  li { margin-bottom: 10px; font-size: 15px; color: var(--text); }
+  li b { color: #fff; }
+  code {
+    background: #1f232c;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 13px;
+    color: #b9c6ff;
+  }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .card h3 { margin: 0 0 6px; font-size: 14px; color: var(--text); }
+  .card p { margin: 0; font-size: 13.5px; color: var(--muted); }
+  .verdict {
+    background: linear-gradient(135deg, #1c2130, #171a21);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--warn);
+    border-radius: 10px;
+    padding: 22px 24px;
+  }
+  .verdict h2 { border: none; padding: 0; margin-bottom: 10px; }
+  .verdict .label { color: var(--warn); font-weight: 700; }
+  ol { padding-left: 20px; }
+  ol li { margin-bottom: 8px; }
+  .footer { color: var(--muted); font-size: 12px; margin-top: 48px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow">Análisis técnico &middot; 2026-09-04</div>
+  <h1>Odoo Agentic Headless</h1>
+  <div class="subtitle">Comparación contra Odoo base y evaluación de si es promocionable</div>
+
+  <div class="badges">
+    <div class="badge">Base: <b>Odoo 19.0</b></div>
+    <div class="badge"><b>118</b> commits</div>
+    <div class="badge">Inicio: <b>Jun 2026</b></div>
+    <div class="badge"><b>39</b> endpoints propios</div>
+    <div class="badge"><b>1.099</b> líneas de tests</div>
+  </div>
+
+  <section>
+    <h2>Qué es</h2>
+    <p>Fork limpio de Odoo 19.0 (<code>vendor/odoo</code>, sin modificaciones respecto al upstream) más un módulo custom propio, <code>custom_addons/agentic_headless</code>, que expone Odoo como una API JSON "headless" pensada para que agentes de IA lo operen sin pasar por la UI web. Proyecto individual, con disciplina de "daily loop": cada feature tiene ticket <code>AH-00xx</code>, entrada en backlog y nota diaria.</p>
+  </section>
+
+  <section>
+    <h2>Diferencial concreto vs Odoo base</h2>
+    <p>Nada de lo siguiente existe en Odoo estándar:</p>
+    <div class="grid">
+      <div class="card">
+        <h3>API headless (39 rutas)</h3>
+        <p><code>business_snapshot</code>, <code>nl_search</code>, <code>action_plan</code>/<code>execute_plan</code> con aprobación previa, <code>audit_query</code>, <code>agent_digest</code>, SSE de eventos en vivo.</p>
+      </div>
+      <div class="card">
+        <h3>Servidor MCP real</h3>
+        <p>Cloudflare Worker que traduce MCP → API Odoo. Cualquier cliente MCP (Claude, GEAI) opera Odoo con tools nativas.</p>
+      </div>
+      <div class="card">
+        <h3>Open Knowledge Format</h3>
+        <p>Exporta el estado del negocio como wiki Markdown navegable por agentes (<code>okf_bundle</code>).</p>
+      </div>
+      <div class="card">
+        <h3>Guardrails agénticos</h3>
+        <p>Clasificador de riesgo por operación, aprobaciones con rollback, scoping multi-tenant, auditoría de 90 días.</p>
+      </div>
+    </div>
+    <p style="margin-top:14px;">Ya existe material de producto: <code>MANIFESTO.md</code> ("The Next ERP Has No Screens First"), <code>BENCHMARK.md</code> (50–500x más rápido que la UI) y un guion de demo de 7 minutos.</p>
+  </section>
+
+  <section>
+    <h2>Madurez</h2>
+    <ul>
+      <li><span style="color:var(--good)">✓</span> Tests nativos con <code>TransactionCase</code>, pre-commit hook de sync-check, benchmarks reproducibles.</li>
+      <li><span style="color:var(--bad)">✗</span> Bug activo documentado: <code>call()</code> falla con <code>TypeError</code> en la mayoría de métodos (falta <code>.browse()</code>), parcheado solo ad hoc.</li>
+      <li><span style="color:var(--warn)">!</span> Multi-company resuelto endpoint por endpoint, no de forma transversal.</li>
+      <li><span style="color:var(--bad)">✗</span> Sin CI, sin deployment productivo, sin revisión de seguridad externa, sin UI más allá de aprobaciones móviles.</li>
+    </ul>
+  </section>
+
+  <div class="verdict">
+    <h2 style="color:var(--warn);">Recomendación</h2>
+    <p><span class="label">No promocionarlo tal cual está hoy.</span> Propuesta de valor genuina y poco común en el ecosistema Odoo — pero es una beta técnica, no una oferta comercial lista.</p>
+    <p>Antes de venderlo falta:</p>
+    <ol>
+      <li>Cerrar bugs conocidos (el de <code>call()</code> es crítico).</li>
+      <li>Hardening de seguridad con revisión externa antes de tocar datos reales de clientes.</li>
+      <li>Onboarding self-service (hoy es todo scripts docker locales).</li>
+      <li>Validación con al menos un caso de uso real fuera del entorno del autor.</li>
+    </ol>
+    <p style="margin-top:10px;">Posicionamiento sugerido: <b>demo/pitch a inversores y partners</b>, no producto para clientes finales.</p>
+  </div>
+
+  <div class="footer">odoo-agentic-headless &middot; docs/agentic-analysis.html</div>
+</div>
+</body>
+</html>
