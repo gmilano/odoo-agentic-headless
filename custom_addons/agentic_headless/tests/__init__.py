@@ -7,3 +7,4 @@ from . import test_prune_audit_logs_guard
 from . import test_prune_audit_logs_execute_guard
 from . import test_company_scope
 from . import test_permission_profiles
+from . import test_controller_dispatch
