@@ -195,3 +195,155 @@ class TestSchemaDispatch(_ControllerDispatchTestCase):
         self.assertIn("name", body["fields"])
         self.assertIn("email", body["fields"])
         self.assertEqual(body["fields"]["name"]["type"], "char")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestCreateDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/create` (AH-0162): the write-path counterpart to
+    TestSchemaDispatch -- auth -> profile enforcement -> model lookup ->
+    values validation -> apply_create_company_default -> model.create(),
+    exercised through the bound route method itself, not the individual
+    helpers in isolation (AH-0161's follow-up: "extend test_controller_
+    dispatch.py to more write-path routes now that the pattern exists")."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"model": "res.partner", "values": {"name": "Acme"}})
+        response = self.controller.create()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_executive_profile_is_blocked_from_create(self):
+        self._authed_request(
+            body={"model": "res.partner", "values": {"name": "Acme"}},
+            headers={"X-Agentic-Profile": "executive"},
+        )
+        response = self.controller.create()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "operation_not_permitted_for_profile")
+
+    def test_unknown_model_returns_404(self):
+        self._authed_request(body={"model": "no.such.model", "values": {}})
+        response = self.controller.create()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "unknown_model")
+
+    def test_missing_values_returns_400(self):
+        self._authed_request(body={"model": "res.partner"})
+        response = self.controller.create()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_values")
+
+    def test_admin_profile_creates_record_with_company_default_applied(self):
+        self._authed_request(body={"model": "res.partner", "values": {"name": "AH-0162 Dispatch Test Co"}})
+        response = self.controller.create()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["display_name"], "AH-0162 Dispatch Test Co")
+        record = self.env["res.partner"].browse(body["id"])
+        self.assertTrue(record.exists())
+        self.assertEqual(record.company_id, self.env.company)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestWriteDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/write` (AH-0162): auth -> profile enforcement -> model
+    lookup -> ids/values validation -> foreign_company_records cross-company
+    guard -> records.write(), exercised through the bound route method."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        self.partner = self.env["res.partner"].create({"name": "AH-0162 Write Target"})
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"model": "res.partner", "ids": [self.partner.id], "values": {"name": "x"}})
+        response = self.controller.write()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_executive_profile_is_blocked_from_write(self):
+        self._authed_request(
+            body={"model": "res.partner", "ids": [self.partner.id], "values": {"name": "x"}},
+            headers={"X-Agentic-Profile": "executive"},
+        )
+        response = self.controller.write()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "operation_not_permitted_for_profile")
+
+    def test_invalid_ids_returns_400(self):
+        self._authed_request(body={"model": "res.partner", "ids": "not-a-list", "values": {"name": "x"}})
+        response = self.controller.write()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_ids")
+
+    def test_invalid_values_returns_400(self):
+        self._authed_request(body={"model": "res.partner", "ids": [self.partner.id], "values": "not-a-dict"})
+        response = self.controller.write()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_values")
+
+    def test_cross_company_write_is_blocked_without_all_companies_flag(self):
+        other_company = self.env["res.company"].create({"name": "AH-0162 Other Co"})
+        self.partner.write({"company_id": other_company.id})
+        self._authed_request(body={
+            "model": "res.partner",
+            "ids": [self.partner.id],
+            "values": {"name": "should-not-apply"},
+        })
+        response = self.controller.write()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "cross_company_write_blocked")
+        self.assertEqual(self.partner.name, "AH-0162 Write Target")
+
+    def test_cross_company_write_succeeds_with_all_companies_flag(self):
+        other_company = self.env["res.company"].create({"name": "AH-0162 Other Co 2"})
+        self.partner.write({"company_id": other_company.id})
+        self._authed_request(body={
+            "model": "res.partner",
+            "ids": [self.partner.id],
+            "values": {"name": "renamed-cross-company"},
+            "all_companies": True,
+        })
+        response = self.controller.write()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["updated"], 1)
+        self.assertEqual(self.partner.name, "renamed-cross-company")
+
+    def test_same_company_write_succeeds(self):
+        self._authed_request(body={
+            "model": "res.partner",
+            "ids": [self.partner.id],
+            "values": {"name": "renamed-same-company"},
+        })
+        response = self.controller.write()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["updated"], 1)
+        self.assertEqual(self.partner.name, "renamed-same-company")
