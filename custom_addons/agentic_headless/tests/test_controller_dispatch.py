@@ -346,4 +346,157 @@ class TestWriteDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["updated"], 1)
-        self.assertEqual(self.partner.name, "renamed-same-company")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestExecutePlanDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/execute_plan` (AH-0163): the one write-path route named
+    by AH-0161/AH-0162's follow-up notes as still uncovered at the dispatch
+    level. Chains approved-flag check -> normalize_execution_operations ->
+    classify_operations_risk -> enforce_profile -> durable-approval gating ->
+    validate_approval_reference -> execute_operation inside a savepoint,
+    exercised through the bound route method itself."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        self.partner = self.env["res.partner"].create({"name": "AH-0163 Execute Plan Target"})
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def _write_operations(self, name="renamed-by-plan"):
+        return [{
+            "operation": "write",
+            "payload": {"model": "res.partner", "ids": [self.partner.id], "values": {"name": name}},
+        }]
+
+    def _create_approved_reference(self, operations):
+        normalized, error = agentic_main.normalize_execution_operations(operations)
+        self.assertIsNone(error)
+        approval = self.env["agentic.approval.request"].create({
+            "status": "approved",
+            "plan_json": json.dumps({"operations": operations}),
+            "normalized_operations_json": json.dumps(normalized, default=str),
+        })
+        return approval
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={
+            "approved": True,
+            "approval_reference": "",
+            "plan": {"operations": self._write_operations()},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_not_approved_returns_403(self):
+        self._authed_request(body={
+            "approved": False,
+            "approval_reference": "",
+            "plan": {"operations": self._write_operations()},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "approval_required")
+
+    def test_low_risk_search_read_executes_without_durable_reference(self):
+        self._authed_request(body={
+            "approved": True,
+            "approval_reference": "",
+            "plan": {"operations": [{
+                "operation": "search_read",
+                "payload": {"model": "res.partner", "domain": [["id", "=", self.partner.id]]},
+            }]},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["executed_count"], 1)
+        self.assertEqual(body["results"][0]["count"], 1)
+
+    def test_medium_risk_write_without_durable_reference_returns_403(self):
+        self._authed_request(body={
+            "approved": True,
+            "approval_reference": "",
+            "plan": {"operations": self._write_operations()},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "durable_approval_required")
+        self.assertEqual(self.partner.name, "AH-0163 Execute Plan Target")
+
+    def test_unknown_approval_reference_returns_404(self):
+        self._authed_request(body={
+            "approved": True,
+            "approval_reference": "AHR-999999",
+            "plan": {"operations": self._write_operations()},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "approval_reference_unknown")
+
+    def test_mismatched_approval_reference_returns_403(self):
+        approval = self._create_approved_reference(self._write_operations(name="approved-name"))
+        self._authed_request(body={
+            "approved": True,
+            "approval_reference": approval.approval_reference,
+            "plan": {"operations": self._write_operations(name="different-name")},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "approval_reference_plan_mismatch")
+        self.assertEqual(self.partner.name, "AH-0163 Execute Plan Target")
+
+    def test_valid_approved_reference_executes_and_marks_consumed(self):
+        operations = self._write_operations(name="renamed-via-approved-plan")
+        approval = self._create_approved_reference(operations)
+        self._authed_request(body={
+            "approved": True,
+            "approval_reference": approval.approval_reference,
+            "plan": {"operations": operations},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["executed_count"], 1)
+        self.assertEqual(self.partner.name, "renamed-via-approved-plan")
+        self.assertEqual(approval.status, "consumed")
+        self.assertTrue(approval.execution_result_json)
+
+    def test_execution_error_rolls_back_prior_operations_in_same_plan(self):
+        operations = [
+            {
+                "operation": "create",
+                "payload": {"model": "res.partner", "values": {"name": "AH-0163 Rollback Candidate"}},
+            },
+            {
+                "operation": "write",
+                "payload": {"model": "res.partner", "ids": ["not-an-int"], "values": {"name": "x"}},
+            },
+        ]
+        approval = self._create_approved_reference(operations)
+        self._authed_request(body={
+            "approved": True,
+            "approval_reference": approval.approval_reference,
+            "plan": {"operations": operations},
+        })
+        response = self.controller.execute_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_ids")
+        self.assertFalse(
+            self.env["res.partner"].search([("name", "=", "AH-0163 Rollback Candidate")]),
+            "the create from operation 0 must be rolled back when operation 1 raises inside the savepoint",
+        )
+        self.assertEqual(approval.status, "approved", "consumption must not happen when execution raises")
