@@ -500,3 +500,87 @@ class TestExecutePlanDispatch(_ControllerDispatchTestCase):
             "the create from operation 0 must be rolled back when operation 1 raises inside the savepoint",
         )
         self.assertEqual(approval.status, "approved", "consumption must not happen when execution raises")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestModuleInstallDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/module_install` (AH-0164): admin-only, approval-gated
+    write route that AH-0161/.../AH-0163's dispatch sweep never covered --
+    `test_module_install_guard.py`/`test_module_install_status.py` only
+    exercise the `agentic.approval.request` model methods directly. Uses
+    `hr`, deliberately distinct from `mrp`/`purchase` (which module_gap_check
+    coverage in AH-0130/AH-0131/AH-0134 relies on staying uninstalled), so
+    this test can't accidentally interact with that coverage."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        os.environ.pop("AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL", None)
+        self.addCleanup(lambda: os.environ.pop("AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL", None))
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"modules": ["hr"]})
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_ops_profile_is_blocked_from_module_install(self):
+        self._authed_request(body={"modules": ["hr"]}, headers={"X-Agentic-Profile": "ops"})
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "operation_not_permitted_for_profile")
+
+    def test_missing_modules_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_modules")
+
+    def test_unknown_module_returns_404(self):
+        self._authed_request(body={"modules": ["no_such_module_xyz"]})
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "unknown_module")
+
+    def test_already_installed_module_short_circuits(self):
+        self._authed_request(body={"modules": ["base"]})
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status"], "already_installed")
+
+    def test_gap_module_without_approval_submits_for_approval(self):
+        self._authed_request(body={"modules": ["hr"]})
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(body["status"], "submitted_for_approval")
+        self.assertEqual(body["gap_modules"], ["hr"])
+        reference = body["approval_request"]["approval_reference"]
+        approval = self.env["agentic.approval.request"].search([("approval_reference", "=", reference)])
+        self.assertEqual(approval.status, "pending")
+        self.assertEqual(approval.risk, "high")
+
+    def test_approved_reference_without_env_flag_reports_execution_disabled(self):
+        self._authed_request(body={"modules": ["hr"]})
+        submit_response = self.controller.module_install()
+        reference = self._body(submit_response)["approval_request"]["approval_reference"]
+        approval = self.env["agentic.approval.request"].search([("approval_reference", "=", reference)])
+        approval.write({"status": "approved"})
+
+        self._authed_request(body={"modules": ["hr"], "approved": True, "approval_reference": reference})
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["status"], "approved_execution_disabled")
+        self.assertEqual(approval.status, "approved", "must stay approved, not consumed, when the env flag is unset")
