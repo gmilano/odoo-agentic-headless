@@ -584,3 +584,96 @@ class TestModuleInstallDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["status"], "approved_execution_disabled")
         self.assertEqual(approval.status, "approved", "must stay approved, not consumed, when the env flag is unset")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestPruneAuditLogsDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/prune_audit_logs` (AH-0164's follow-up): the other
+    admin-only, approval-gated write route the dispatch sweep never
+    covered. `test_prune_audit_logs_guard.py`/`test_prune_audit_logs_execute_guard.py`
+    only exercise `validate_approval_reference()`/`action_execute_prune_audit_logs()`
+    directly, never the bound route -- and neither ever reaches the "pruned"
+    success branch, since the model-level guard test deliberately avoids a
+    real deletion. TransactionCase rolls back after every test, so exercising
+    the real delete here is safe and closes that last gap.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def _make_expired_log(self, days_ago):
+        log = self.env["agentic.request.log"].create({
+            "name": "Old test log",
+            "endpoint": "/agentic/v1/test",
+            "method": "POST",
+            "status_code": 200,
+            "ok": True,
+            "authenticated": True,
+        })
+        self.env.cr.execute(
+            "UPDATE agentic_request_log SET create_date = now() - interval %s WHERE id = %s",
+            (f"{days_ago} days", log.id),
+        )
+        return log
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"retention_days": 90})
+        response = self.controller.prune_audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_ops_profile_is_blocked_from_prune_audit_logs(self):
+        self._authed_request(body={"retention_days": 90}, headers={"X-Agentic-Profile": "ops"})
+        response = self.controller.prune_audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "operation_not_permitted_for_profile")
+
+    def test_no_expired_logs_returns_nothing_to_prune(self):
+        self._authed_request(body={"retention_days": 3650})
+        response = self.controller.prune_audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status"], "nothing_to_prune")
+        self.assertEqual(body["expired_count"], 0)
+
+    def test_expired_logs_without_approval_submit_for_approval(self):
+        self._make_expired_log(100)
+        self._make_expired_log(200)
+        self._authed_request(body={"retention_days": 90})
+        response = self.controller.prune_audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(body["status"], "submitted_for_approval")
+        self.assertEqual(body["expired_count"], 2)
+        reference = body["approval_request"]["approval_reference"]
+        approval = self.env["agentic.approval.request"].search([("approval_reference", "=", reference)])
+        self.assertEqual(approval.status, "pending")
+        self.assertEqual(approval.risk, "high")
+
+    def test_approved_reference_prunes_and_consumes_approval(self):
+        self._make_expired_log(100)
+        self._make_expired_log(200)
+        self._authed_request(body={"retention_days": 90})
+        submit_response = self.controller.prune_audit_logs()
+        reference = self._body(submit_response)["approval_request"]["approval_reference"]
+        approval = self.env["agentic.approval.request"].search([("approval_reference", "=", reference)])
+        approval.write({"status": "approved"})
+
+        self._authed_request(body={"retention_days": 90, "approved": True, "approval_reference": reference})
+        response = self.controller.prune_audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status"], "pruned")
+        self.assertEqual(body["deleted_count"], 2)
+        self.assertEqual(approval.status, "consumed")
+        self.assertIn("deleted_count", approval.execution_result_json)
