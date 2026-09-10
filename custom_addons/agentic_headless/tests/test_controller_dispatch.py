@@ -677,3 +677,157 @@ class TestPruneAuditLogsDispatch(_ControllerDispatchTestCase):
         self.assertEqual(body["deleted_count"], 2)
         self.assertEqual(approval.status, "consumed")
         self.assertIn("deleted_count", approval.execution_result_json)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestNlSearchDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/nl_search` (AH-0165's follow-up): a comprehension
+    endpoint with company-scope branching that, unlike the write-path
+    routes covered by AH-0157/0161-0165, had only ever been exercised via
+    `parse_nl_search_query()` unit tests and live HTTP smoke -- never
+    through the bound route, and never with a cross-company fixture proving
+    the company-scope guard actually hides/reveals results end-to-end.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"query": "customers"})
+        response = self.controller.nl_search()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_query_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.nl_search()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "query_required")
+
+    def test_query_returns_matching_customer(self):
+        self.env["res.partner"].create({
+            "name": "AH0166NlSearchCustomer",
+            "customer_rank": 1,
+        })
+        self._authed_request(body={"query": "customers named AH0166NlSearchCustomer"})
+        response = self.controller.nl_search()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["model"], "res.partner")
+        names = [r["name"] for r in body["results"]]
+        self.assertIn("AH0166NlSearchCustomer", names)
+
+    def test_foreign_company_customer_hidden_by_default_visible_with_all_companies(self):
+        other_company = self.env["res.company"].create({"name": "AH-0166 Foreign Co"})
+        self.env["res.partner"].create({
+            "name": "AH0166ForeignCustomer",
+            "customer_rank": 1,
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={"query": "customers named AH0166ForeignCustomer"})
+        response = self.controller.nl_search()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scope"]["company_scoped"])
+        names = [r["name"] for r in body["results"]]
+        self.assertNotIn("AH0166ForeignCustomer", names, "foreign-company record must not leak into default scope")
+
+        self._authed_request(body={"query": "customers named AH0166ForeignCustomer", "all_companies": True})
+        response = self.controller.nl_search()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        names = [r["name"] for r in body["results"]]
+        self.assertIn("AH0166ForeignCustomer", names)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestEntitySummaryDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/entity_summary` (AH-0165's follow-up), the other
+    comprehension endpoint with company-scope branching flagged as
+    helper-tested but never route-tested. The record-leak guard (a
+    cross-company record must report `not_found`, not its data) had never
+    been proven through the actual bound route before this.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"model": "res.partner", "id": 1})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_model_returns_400(self):
+        self._authed_request(body={"id": 1})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "model_required")
+
+    def test_missing_id_returns_400(self):
+        self._authed_request(body={"model": "res.partner"})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "id_required")
+
+    def test_unknown_model_returns_404(self):
+        self._authed_request(body={"model": "not.a.real.model", "id": 1})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "model_not_found")
+
+    def test_record_not_found_returns_404(self):
+        self._authed_request(body={"model": "res.partner", "id": 999999999})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_successful_summary_via_alias(self):
+        partner = self.env["res.partner"].create({"name": "AH0166 Entity Summary Customer"})
+        self._authed_request(body={"model": "customer", "id": partner.id})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["model"], "res.partner")
+        self.assertEqual(body["record"]["name"], "AH0166 Entity Summary Customer")
+
+    def test_foreign_company_record_reports_not_found_and_is_visible_with_company_id(self):
+        other_company = self.env["res.company"].create({"name": "AH-0166 Entity Summary Foreign Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH0166 Foreign Entity Summary Customer",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={"model": "res.partner", "id": partner.id})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404, "foreign-company record must not leak into default scope")
+        self.assertEqual(body["error"]["code"], "not_found")
+
+        self._authed_request(body={"model": "res.partner", "id": partner.id, "company_id": other_company.id})
+        response = self.controller.entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["record"]["name"], "AH0166 Foreign Entity Summary Customer")
