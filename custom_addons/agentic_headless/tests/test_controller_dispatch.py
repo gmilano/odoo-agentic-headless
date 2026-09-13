@@ -831,3 +831,208 @@ class TestEntitySummaryDispatch(_ControllerDispatchTestCase):
         body = self._body(response)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["record"]["name"], "AH0166 Foreign Entity Summary Customer")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestBusinessSnapshotDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/business_snapshot` (AH-0167, picking up AH-0166's named
+    follow-up: the same company-scope-leak dispatch pattern extended to
+    `business_snapshot`/`business_events`/`batch_entity_summary`, which were
+    still only helper-tested via `model_snapshot()`/`resolve_company_scope()`
+    unit tests, never through the bound route with a real cross-company
+    fixture.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_erp_surface(self):
+        self._authed_request(body={})
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        surface_models = [item["model"] for item in body["erp_surface"]]
+        self.assertIn("crm.lead", surface_models)
+
+    def test_foreign_company_crm_lead_hidden_by_default_visible_with_all_companies(self):
+        other_company = self.env["res.company"].create({"name": "AH-0167 Snapshot Foreign Co"})
+        self.env["crm.lead"].create({
+            "name": "AH0167 Foreign Snapshot Lead",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={})
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        crm_surface = next(item for item in body["erp_surface"] if item["model"] == "crm.lead")
+        self.assertTrue(crm_surface["company_scoped"])
+        sample_names = [row.get("name") for row in crm_surface["sample"]]
+        self.assertNotIn(
+            "AH0167 Foreign Snapshot Lead",
+            sample_names,
+            "foreign-company record must not leak into the default-scope sample",
+        )
+
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        crm_surface = next(item for item in body["erp_surface"] if item["model"] == "crm.lead")
+        self.assertFalse(crm_surface["company_scoped"])
+        sample_names = [row.get("name") for row in crm_surface["sample"]]
+        self.assertIn("AH0167 Foreign Snapshot Lead", sample_names)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestBusinessEventsDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/business_events` (AH-0167), the third comprehension
+    endpoint AH-0166's follow-up named as still helper-tested-only for
+    company scoping.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.business_events()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_events(self):
+        self._authed_request(body={})
+        response = self.controller.business_events()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("events", body)
+
+    def test_foreign_company_crm_lead_hidden_by_default_visible_with_all_companies(self):
+        other_company = self.env["res.company"].create({"name": "AH-0167 Events Foreign Co"})
+        self.env["crm.lead"].create({
+            "name": "AH0167 Foreign Events Lead",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={})
+        response = self.controller.business_events()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        names = [event.get("record_name") for event in body["events"]]
+        self.assertNotIn(
+            "AH0167 Foreign Events Lead",
+            names,
+            "foreign-company record must not leak into the default-scope event feed",
+        )
+
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.business_events()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        names = [event.get("record_name") for event in body["events"]]
+        self.assertIn("AH0167 Foreign Events Lead", names)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestBatchEntitySummaryDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/batch_entity_summary` (AH-0167), the last of the three
+    comprehension endpoints AH-0166 flagged as company-scoped but only
+    helper-tested (its per-entity company-scope branch reuses the same
+    guard as `entity_summary`, but had never been proven end-to-end through
+    the bound route with a batch payload).
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"entities": [{"model": "res.partner", "id": 1}]})
+        response = self.controller.batch_entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_entities_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.batch_entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "entities_required")
+
+    def test_mixed_batch_reports_per_index_ok_and_errors(self):
+        partner = self.env["res.partner"].create({"name": "AH0167 Batch Customer"})
+        self._authed_request(body={
+            "entities": [
+                {"model": "customer", "id": partner.id},
+                {"model": "res.partner", "id": 999999999},
+                {"model": "not.a.real.model", "id": 1},
+            ],
+        })
+        response = self.controller.batch_entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["total"], 3)
+        self.assertEqual(body["ok_count"], 1)
+        self.assertEqual(body["error_count"], 2)
+        self.assertTrue(body["results"][0]["ok"])
+        self.assertEqual(body["results"][0]["record"]["name"], "AH0167 Batch Customer")
+        self.assertFalse(body["results"][1]["ok"])
+        self.assertEqual(body["results"][1]["error"], "not_found")
+        self.assertFalse(body["results"][2]["ok"])
+        self.assertEqual(body["results"][2]["error"], "model_not_found")
+
+    def test_foreign_company_record_reports_not_found_and_is_visible_with_company_id(self):
+        other_company = self.env["res.company"].create({"name": "AH-0167 Batch Foreign Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH0167 Foreign Batch Customer",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={"entities": [{"model": "res.partner", "id": partner.id}]})
+        response = self.controller.batch_entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(body["results"][0]["ok"])
+        self.assertEqual(
+            body["results"][0]["error"],
+            "not_found",
+            "foreign-company record must not leak into the default-scope batch result",
+        )
+
+        self._authed_request(body={
+            "entities": [{"model": "res.partner", "id": partner.id}],
+            "company_id": other_company.id,
+        })
+        response = self.controller.batch_entity_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["results"][0]["ok"])
+        self.assertEqual(body["results"][0]["record"]["name"], "AH0167 Foreign Batch Customer")
