@@ -1036,3 +1036,133 @@ class TestBatchEntitySummaryDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(body["results"][0]["ok"])
         self.assertEqual(body["results"][0]["record"]["name"], "AH0167 Foreign Batch Customer")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestBusinessCockpitDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/business_cockpit` (AH-0168), the next named gap from
+    AH-0167's follow-up: company-scoped comprehension endpoints proven only
+    at the `resolve_company_scope()`/`cockpit_pipeline()` helper level, never
+    through the bound route with a real cross-company fixture.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.business_cockpit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_pipeline(self):
+        self._authed_request(body={})
+        response = self.controller.business_cockpit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("pipeline", body["cockpit"])
+
+    def test_foreign_company_opportunity_hidden_by_default_visible_with_all_companies(self):
+        other_company = self.env["res.company"].create({"name": "AH-0168 Cockpit Foreign Co"})
+        self.env["crm.lead"].create({
+            "name": "AH0168 Foreign Cockpit Opportunity",
+            "company_id": other_company.id,
+            "expected_revenue": 12345,
+        })
+
+        self._authed_request(body={})
+        response = self.controller.business_cockpit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        pipeline = body["cockpit"]["pipeline"]
+        self.assertTrue(pipeline["company_scoped"])
+        sample_names = [row.get("name") for row in pipeline["top_opportunities"]]
+        self.assertNotIn(
+            "AH0168 Foreign Cockpit Opportunity",
+            sample_names,
+            "foreign-company opportunity must not leak into the default-scope pipeline sample",
+        )
+
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.business_cockpit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        pipeline = body["cockpit"]["pipeline"]
+        self.assertFalse(pipeline["company_scoped"])
+        sample_names = [row.get("name") for row in pipeline["top_opportunities"]]
+        self.assertIn("AH0168 Foreign Cockpit Opportunity", sample_names)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestAuditLogsDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/audit_logs` (AH-0168). Unlike the other endpoints in this
+    sweep, `agentic.request.log` carries no `company_id` (AH-0149 made the
+    deliberate call that exact scoping isn't possible for it — it records
+    API calls, not business records), so there is no cross-company fixture
+    here; this proves auth guard, baseline shape, and the ``endpoint``
+    filter at the bound-route level instead.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_logs(self):
+        self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/health",
+            "method": "GET",
+            "operation": "health",
+            "status_code": 200,
+            "ok": True,
+        })
+
+        self._authed_request(body={})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertGreaterEqual(body["count"], 1)
+
+    def test_endpoint_filter_excludes_non_matching_logs(self):
+        self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/AH0168-alpha",
+            "method": "GET",
+            "operation": "test",
+            "status_code": 200,
+            "ok": True,
+        })
+        self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/AH0168-beta",
+            "method": "GET",
+            "operation": "test",
+            "status_code": 200,
+            "ok": True,
+        })
+
+        self._authed_request(body={"endpoint": "/agentic/v1/AH0168-alpha"})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        endpoints = [log["endpoint"] for log in body["logs"]]
+        self.assertIn("/agentic/v1/AH0168-alpha", endpoints)
+        self.assertNotIn("/agentic/v1/AH0168-beta", endpoints)
