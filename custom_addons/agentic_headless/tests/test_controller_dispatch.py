@@ -1166,3 +1166,84 @@ class TestAuditLogsDispatch(_ControllerDispatchTestCase):
         endpoints = [log["endpoint"] for log in body["logs"]]
         self.assertIn("/agentic/v1/AH0168-alpha", endpoints)
         self.assertNotIn("/agentic/v1/AH0168-beta", endpoints)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestAgentContextDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/agent_context` (AH-0169), the first of the five
+    remaining company-scoped endpoints AH-0168's own follow-up named:
+    `agent_context`, `agent_digest`, `context_primer`, `entity_timeline`,
+    `multi_company_readiness`. Its `snapshot.record_counts` bundles the
+    same per-domain counts as `business_snapshot`, keyed by
+    `ERP_MODEL_CATALOG` domain name (`crm.lead` -> `crm_pipeline`), through
+    `resolve_company_scope`.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.agent_context()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_expected_shape(self):
+        self._authed_request(body={})
+        response = self.controller.agent_context()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("next_since", body)
+        self.assertIn("capabilities", body)
+        self.assertIn("snapshot", body)
+        self.assertIn("approvals", body)
+        self.assertIn("events", body)
+        self.assertIn("record_counts", body["snapshot"])
+
+    def test_foreign_company_crm_lead_hidden_by_default_visible_with_all_companies(self):
+        self._authed_request(body={})
+        baseline = self._body(self.controller.agent_context())
+        baseline_count = baseline["snapshot"]["record_counts"].get("crm_pipeline", 0)
+
+        other_company = self.env["res.company"].create({"name": "AH-0169 Context Foreign Co"})
+        self.env["crm.lead"].create({
+            "name": "AH0169 Foreign Context Lead",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={})
+        response = self.controller.agent_context()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            body["snapshot"]["record_counts"].get("crm_pipeline", 0),
+            baseline_count,
+            "foreign-company record must not leak into the default-scope record count",
+        )
+
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.agent_context()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            body["snapshot"]["record_counts"].get("crm_pipeline", 0),
+            baseline_count + 1,
+        )
+
+    def test_since_cursor_filters_events_and_chains_via_next_since(self):
+        self._authed_request(body={})
+        first = self._body(self.controller.agent_context())
+        self.assertFalse(first["events"]["since_explicit"])
+
+        self._authed_request(body={"since": first["next_since"]})
+        second = self._body(self.controller.agent_context())
+        self.assertTrue(second["events"]["since_explicit"])
+        self.assertEqual(second["events"]["since"], first["next_since"])
