@@ -1247,3 +1247,94 @@ class TestAgentContextDispatch(_ControllerDispatchTestCase):
         second = self._body(self.controller.agent_context())
         self.assertTrue(second["events"]["since_explicit"])
         self.assertEqual(second["events"]["since"], first["next_since"])
+
+
+class TestAgentDigestDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/agent_digest` (AH-0170), the second of the five
+    remaining company-scoped endpoints AH-0168's follow-up named:
+    `agent_context` (AH-0169), `agent_digest`, `context_primer`,
+    `entity_timeline`, `multi_company_readiness`. Its `metrics` bundle
+    reuses the same `cockpit_*` helpers as `business_cockpit`
+    (AH-0168), company-scoped through `resolve_company_scope`; the
+    `crm.lead`-backed `pipeline_open_count` metric is the cross-company
+    probe, mirroring the `crm_pipeline` fixture AH-0169 used for
+    `agent_context`.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.agent_digest()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_expected_shape(self):
+        self._authed_request(body={})
+        response = self.controller.agent_digest()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["period"], "today")
+        self.assertEqual(body["period_days"], 1)
+        self.assertIn("headline", body)
+        self.assertIn("briefing", body)
+        self.assertIn("alerts", body)
+        self.assertIn("recommendations", body)
+        self.assertIn("metrics", body)
+        self.assertIn("recent_events", body)
+        self.assertIn("pipeline_open_count", body["metrics"])
+        self.assertEqual(body["alert_count"], len(body["alerts"]))
+        self.assertEqual(
+            body["critical_count"] + body["warning_count"] <= body["alert_count"],
+            True,
+        )
+
+    def test_period_param_variants_set_period_days(self):
+        for period, expected_days in (("today", 1), ("week", 7), ("month", 30)):
+            self._authed_request(body={"period": period})
+            response = self.controller.agent_digest()
+            body = self._body(response)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(body["period"], period)
+            self.assertEqual(body["period_days"], expected_days)
+
+    def test_foreign_company_crm_lead_hidden_by_default_visible_with_all_companies(self):
+        self._authed_request(body={})
+        baseline = self._body(self.controller.agent_digest())
+        baseline_count = baseline["metrics"].get("pipeline_open_count") or 0
+
+        other_company = self.env["res.company"].create({"name": "AH-0170 Digest Foreign Co"})
+        self.env["crm.lead"].create({
+            "name": "AH0170 Foreign Digest Lead",
+            "company_id": other_company.id,
+            "expected_revenue": 1000.0,
+            "probability": 50.0,
+        })
+
+        self._authed_request(body={})
+        response = self.controller.agent_digest()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            body["metrics"].get("pipeline_open_count") or 0,
+            baseline_count,
+            "foreign-company lead must not leak into the default-scope pipeline metric",
+        )
+
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.agent_digest()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            body["metrics"].get("pipeline_open_count") or 0,
+            baseline_count + 1,
+        )
