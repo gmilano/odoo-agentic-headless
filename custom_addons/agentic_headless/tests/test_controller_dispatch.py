@@ -1338,3 +1338,91 @@ class TestAgentDigestDispatch(_ControllerDispatchTestCase):
             body["metrics"].get("pipeline_open_count") or 0,
             baseline_count + 1,
         )
+
+
+class TestContextPrimerDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/context_primer` (AH-0171), the third of the five
+    remaining company-scoped endpoints AH-0168's follow-up named:
+    `agent_context` (AH-0169), `agent_digest` (AH-0170), `context_primer`,
+    `entity_timeline`, `multi_company_readiness`. Reimplements
+    `agent_context`/`agent_digest`'s logic inline rather than calling
+    those endpoints (per AH-0143's note), so its own `snapshot` block is
+    the cross-company probe here, mirroring AH-0169's `crm_pipeline`
+    fixture on `agent_context` rather than AH-0170's `metrics` fixture
+    on `agent_digest` — `context_primer` never surfaces a top-level
+    `metrics` block.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.context_primer()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_expected_shape(self):
+        self._authed_request(body={})
+        response = self.controller.context_primer()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["period"], "today")
+        self.assertIn("next_since", body)
+        self.assertIn("company_scope", body)
+        self.assertIn("capabilities", body)
+        self.assertIn("snapshot", body)
+        self.assertIn("record_counts", body["snapshot"])
+        self.assertIn("events", body)
+        self.assertIn("headline", body)
+        self.assertIn("briefing", body)
+        self.assertIn("alerts", body)
+        self.assertIn("recommendations", body)
+        self.assertIn("top_approvals", body)
+        self.assertIn("top_approval_entities", body)
+
+    def test_period_param_variants_are_echoed(self):
+        for period in ("today", "week", "month"):
+            self._authed_request(body={"period": period})
+            response = self.controller.context_primer()
+            body = self._body(response)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(body["period"], period)
+
+    def test_foreign_company_crm_lead_hidden_by_default_visible_with_all_companies(self):
+        self._authed_request(body={})
+        baseline = self._body(self.controller.context_primer())
+        baseline_count = baseline["snapshot"]["record_counts"].get("crm_pipeline", 0)
+
+        other_company = self.env["res.company"].create({"name": "AH-0171 Primer Foreign Co"})
+        self.env["crm.lead"].create({
+            "name": "AH0171 Foreign Primer Lead",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={})
+        response = self.controller.context_primer()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            body["snapshot"]["record_counts"].get("crm_pipeline", 0),
+            baseline_count,
+            "foreign-company record must not leak into the default-scope record count",
+        )
+
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.context_primer()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            body["snapshot"]["record_counts"].get("crm_pipeline", 0),
+            baseline_count + 1,
+        )
