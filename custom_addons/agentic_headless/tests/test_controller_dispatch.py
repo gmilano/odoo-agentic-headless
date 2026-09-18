@@ -1426,3 +1426,102 @@ class TestContextPrimerDispatch(_ControllerDispatchTestCase):
             body["snapshot"]["record_counts"].get("crm_pipeline", 0),
             baseline_count + 1,
         )
+
+
+class TestEntityTimelineDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/entity_timeline` (AH-0172), the fourth of the five
+    company-scoped endpoints AH-0168's follow-up named:
+    `agent_context` (AH-0169), `agent_digest` (AH-0170), `context_primer`
+    (AH-0171), `entity_timeline`, `multi_company_readiness`. Unlike
+    `entity_summary`, `entity_timeline` never validates that the target
+    model exists (an unknown model just yields an empty `agentic.request.log`
+    filter and a 200 with an empty timeline) — that asymmetry is worth
+    pinning down alongside the record-leak guard shared with `entity_summary`.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def _log_write_event(self, model_name, record_id):
+        return self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/write",
+            "method": "POST",
+            "operation": "write",
+            "model_name": model_name,
+            "status_code": 200,
+            "ok": True,
+            "authenticated": True,
+            "payload_json": json.dumps({"model": model_name, "id": record_id, "values": {"name": "Renamed"}}),
+            "response_json": json.dumps({"ok": True, "result": True}),
+        })
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"model": "res.partner", "id": 1})
+        response = self.controller.entity_timeline()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_model_returns_400(self):
+        self._authed_request(body={"id": 1})
+        response = self.controller.entity_timeline()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "model_required")
+
+    def test_missing_id_returns_400(self):
+        self._authed_request(body={"model": "res.partner"})
+        response = self.controller.entity_timeline()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "id_required")
+
+    def test_unknown_model_returns_ok_with_empty_timeline(self):
+        self._authed_request(body={"model": "not.a.real.model", "id": 1})
+        response = self.controller.entity_timeline()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["timeline"], [])
+        self.assertEqual(body["returned"], 0)
+
+    def test_returns_ok_with_matching_timeline_entry(self):
+        partner = self.env["res.partner"].create({"name": "AH0172 Timeline Customer"})
+        self._log_write_event("res.partner", partner.id)
+
+        self._authed_request(body={"model": "res.partner", "id": partner.id})
+        response = self.controller.entity_timeline()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["model"], "res.partner")
+        self.assertEqual(body["id"], partner.id)
+        self.assertEqual(body["returned"], 1)
+        self.assertEqual(len(body["timeline"]), 1)
+        self.assertEqual(body["timeline"][0]["operation"], "write")
+
+    def test_foreign_company_record_reports_not_found_and_is_visible_with_company_id(self):
+        other_company = self.env["res.company"].create({"name": "AH-0172 Timeline Foreign Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH0172 Foreign Timeline Customer",
+            "company_id": other_company.id,
+        })
+        self._log_write_event("res.partner", partner.id)
+
+        self._authed_request(body={"model": "res.partner", "id": partner.id})
+        response = self.controller.entity_timeline()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404, "foreign-company record must not leak its audit timeline")
+        self.assertEqual(body["error"]["code"], "not_found")
+
+        self._authed_request(body={"model": "res.partner", "id": partner.id, "company_id": other_company.id})
+        response = self.controller.entity_timeline()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["returned"], 1)
