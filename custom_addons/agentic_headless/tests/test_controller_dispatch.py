@@ -1525,3 +1525,61 @@ class TestEntityTimelineDispatch(_ControllerDispatchTestCase):
         body = self._body(response)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["returned"], 1)
+
+
+class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/multi_company_readiness` (AH-0173), the last of the five
+    company-scoped endpoints AH-0168's follow-up named: `agent_context`
+    (AH-0169), `agent_digest` (AH-0170), `context_primer` (AH-0171),
+    `entity_timeline` (AH-0172), `multi_company_readiness`. Unlike the other
+    four, this endpoint has no per-request `company_id`/`all_companies`
+    scoping of its own to leak-test — it is itself the diagnostic that
+    reports on `res.company` count and which `ERP_MODEL_CATALOG` models
+    carry `company_id` — so this proves the auth guard, the baseline shape,
+    and that `multi_company_active`/`companies.count` actually flip when a
+    second `res.company` is created, at the bound-route level for the first
+    time.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_returns_ok_with_baseline_shape(self):
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertGreaterEqual(body["companies"]["count"], 1)
+        self.assertIsNotNone(body["companies"]["active_company"])
+        model_names = [item["model"] for item in body["models"]["details"]]
+        self.assertIn("res.partner", model_names)
+        crm_lead_check = next(item for item in body["models"]["details"] if item["model"] == "crm.lead")
+        self.assertTrue(crm_lead_check["has_company_id"])
+
+    def test_second_company_flips_multi_company_active_and_count(self):
+        self._authed_request(body={})
+        baseline = self._body(self.controller.multi_company_readiness())
+        baseline_count = baseline["companies"]["count"]
+
+        self.env["res.company"].create({"name": "AH-0173 Readiness Second Co"})
+
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["companies"]["count"], baseline_count + 1)
+        self.assertTrue(body["multi_company_active"])
