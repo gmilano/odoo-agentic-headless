@@ -1,8 +1,10 @@
 import json
 import os
 
+from datetime import timedelta
 from unittest.mock import patch
 
+from odoo import fields as odoo_fields
 from odoo.http import Response
 from odoo.tests.common import TransactionCase, tagged
 
@@ -645,7 +647,17 @@ class TestPruneAuditLogsDispatch(_ControllerDispatchTestCase):
         self.assertEqual(body["status"], "nothing_to_prune")
         self.assertEqual(body["expired_count"], 0)
 
+    def _expired_count(self, retention_days):
+        cutoff = odoo_fields.Datetime.now() - timedelta(days=retention_days)
+        cutoff_string = odoo_fields.Datetime.to_string(cutoff)
+        return self.env["agentic.request.log"].search_count([("create_date", "<", cutoff_string)])
+
     def test_expired_logs_without_approval_submit_for_approval(self):
+        # Baseline counted before adding fixtures: a long-lived dev database
+        # can already carry real >90-day-old rows from prior live HTTP smoke
+        # tests, so asserting an exact total (rather than the delta this test
+        # actually introduces) is flaky across repeated local runs.
+        baseline = self._expired_count(90)
         self._make_expired_log(100)
         self._make_expired_log(200)
         self._authed_request(body={"retention_days": 90})
@@ -653,13 +665,14 @@ class TestPruneAuditLogsDispatch(_ControllerDispatchTestCase):
         body = self._body(response)
         self.assertEqual(response.status_code, 201)
         self.assertEqual(body["status"], "submitted_for_approval")
-        self.assertEqual(body["expired_count"], 2)
+        self.assertEqual(body["expired_count"], baseline + 2)
         reference = body["approval_request"]["approval_reference"]
         approval = self.env["agentic.approval.request"].search([("approval_reference", "=", reference)])
         self.assertEqual(approval.status, "pending")
         self.assertEqual(approval.risk, "high")
 
     def test_approved_reference_prunes_and_consumes_approval(self):
+        baseline = self._expired_count(90)
         self._make_expired_log(100)
         self._make_expired_log(200)
         self._authed_request(body={"retention_days": 90})
@@ -674,7 +687,7 @@ class TestPruneAuditLogsDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["status"], "pruned")
-        self.assertEqual(body["deleted_count"], 2)
+        self.assertEqual(body["deleted_count"], baseline + 2)
         self.assertEqual(approval.status, "consumed")
         self.assertIn("deleted_count", approval.execution_result_json)
 
