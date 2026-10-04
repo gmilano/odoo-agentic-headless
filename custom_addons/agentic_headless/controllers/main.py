@@ -2136,19 +2136,30 @@ class AgenticHeadlessController(http.Controller):
         offset = bounded_offset(payload.get("offset"))
         domain = approval_request_domain(payload)
         records = approval_model.search(domain, order="create_date desc, id desc", limit=limit, offset=offset)
+        # A caller filtering down to one specific approval_reference (e.g. to inspect
+        # what exactly was approved before resubmitting to execute_plan, or to debug
+        # an approval_reference_plan_mismatch) is doing a single-record lookup, not a
+        # browse — surface the same plan/normalized_operations/approval_note detail
+        # that "action": "create" already returns, instead of forcing them into the
+        # Odoo UI to read plan_json. Also honor an explicit include_plan flag for
+        # multi-record listings that still want full detail.
+        requested_reference = required_string(payload, "approval_reference")
+        include_plan = bool(requested_reference) or bool(payload.get("include_plan"))
         return json_response({
             "ok": True,
             "database": getattr(request.env.cr, "dbname", None),
             "filters": {
                 "status": required_string(payload, "status") or None,
                 "risk": required_string(payload, "risk") or None,
-                "approval_reference": required_string(payload, "approval_reference") or None,
+                "approval_reference": requested_reference or None,
                 "limit": limit,
                 "offset": offset,
             },
             "count": len(records),
             "total_matching": approval_model.search_count(domain),
-            "approval_requests": [serialize_approval_request(record) for record in records],
+            "approval_requests": [
+                serialize_approval_request(record, include_plan=include_plan) for record in records
+            ],
         })
 
     @http.route(

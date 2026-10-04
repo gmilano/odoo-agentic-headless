@@ -1596,3 +1596,96 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["companies"]["count"], baseline_count + 1)
         self.assertTrue(body["multi_company_active"])
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestApprovalRequestsDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/approval_requests` (AH-0175): had no dispatch-level
+    coverage at all despite being the gateway every approval-gated write
+    route (module_install, prune_audit_logs, execute_plan's durable
+    references) funnels through. Also exercises the fix this item makes:
+    `action=list` previously never passed `include_plan=True` to
+    `serialize_approval_request`, so an agent holding an `AHR-...` reference
+    (e.g. from `plan_and_submit`/`module_install`) had no way to read back
+    what plan/normalized_operations it actually points at via the API --
+    only `action=create`'s immediate response included that detail, and
+    only the Odoo UI could show it afterward. Now a single-reference lookup
+    (`approval_reference` filter) or an explicit `include_plan: true` also
+    returns it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def _create_approval(self):
+        self._authed_request(body={
+            "action": "create",
+            "goal": "AH-0175 dispatch test goal",
+            "operations": [{"operation": "search_read", "payload": {"model": "res.partner"}}],
+        })
+        body = self._body(self.controller.approval_requests())
+        return body["approval_request"]["approval_reference"]
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"action": "list"})
+        response = self.controller.approval_requests()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_create_response_includes_plan_detail(self):
+        self._authed_request(body={
+            "action": "create",
+            "goal": "AH-0175 create detail check",
+            "operations": [{"operation": "search_read", "payload": {"model": "res.partner"}}],
+        })
+        response = self.controller.approval_requests()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(body["ok"])
+        item = body["approval_request"]
+        self.assertIn("plan", item)
+        self.assertIn("normalized_operations", item)
+        self.assertTrue(item["approval_reference"].startswith("AHR-"))
+
+    def test_list_without_filter_omits_plan_detail_by_default(self):
+        self._create_approval()
+        self._authed_request(body={"action": "list"})
+        response = self.controller.approval_requests()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertGreaterEqual(body["count"], 1)
+        for item in body["approval_requests"]:
+            self.assertNotIn("plan", item)
+            self.assertNotIn("normalized_operations", item)
+
+    def test_list_filtered_by_reference_includes_plan_detail(self):
+        reference = self._create_approval()
+        self._authed_request(body={"action": "list", "approval_reference": reference})
+        response = self.controller.approval_requests()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["count"], 1)
+        item = body["approval_requests"][0]
+        self.assertEqual(item["approval_reference"], reference)
+        self.assertIn("plan", item)
+        self.assertIn("normalized_operations", item)
+        self.assertEqual(item["plan"]["operations"][0]["operation"], "search_read")
+
+    def test_list_with_explicit_include_plan_flag(self):
+        self._create_approval()
+        self._authed_request(body={"action": "list", "include_plan": True})
+        response = self.controller.approval_requests()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertGreaterEqual(body["count"], 1)
+        for item in body["approval_requests"]:
+            self.assertIn("plan", item)
+            self.assertIn("normalized_operations", item)
