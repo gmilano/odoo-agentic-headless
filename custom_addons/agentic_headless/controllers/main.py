@@ -2135,7 +2135,28 @@ class AgenticHeadlessController(http.Controller):
         limit = min(bounded_limit(payload.get("limit", 50)), 100)
         offset = bounded_offset(payload.get("offset"))
         domain = approval_request_domain(payload)
-        records = approval_model.search(domain, order="create_date desc, id desc", limit=limit, offset=offset)
+        sort = required_string(payload, "sort") or "newest"
+        if sort not in APPROVAL_REQUEST_SORT_ORDERS:
+            return json_error(
+                "invalid_sort",
+                f"sort must be one of: {', '.join(sorted(APPROVAL_REQUEST_SORT_ORDERS))}.",
+                400,
+            )
+        if sort == "risk":
+            # Selection field order is alphabetical ("high" < "low" < "medium"), not
+            # severity, so a SQL `order=` string can't put high-risk first. Fetch the
+            # full matching set unordered and rank in Python instead — matches the
+            # "oldest unactioned approval" style view named in AH-0175's follow-up.
+            all_records = approval_model.search(domain)
+            ranked = sorted(
+                all_records,
+                key=lambda rec: (-APPROVAL_RISK_RANK.get(rec.risk, 0), rec.create_date, rec.id),
+            )
+            records = approval_model.concat(*ranked[offset:offset + limit])
+        else:
+            records = approval_model.search(
+                domain, order=APPROVAL_REQUEST_SORT_ORDERS[sort], limit=limit, offset=offset
+            )
         # A caller filtering down to one specific approval_reference (e.g. to inspect
         # what exactly was approved before resubmitting to execute_plan, or to debug
         # an approval_reference_plan_mismatch) is doing a single-record lookup, not a
@@ -2152,6 +2173,7 @@ class AgenticHeadlessController(http.Controller):
                 "status": required_string(payload, "status") or None,
                 "risk": required_string(payload, "risk") or None,
                 "approval_reference": requested_reference or None,
+                "sort": sort,
                 "limit": limit,
                 "offset": offset,
             },
@@ -6686,6 +6708,15 @@ def approval_request_plan_and_ops(payload):
             "operations": operations,
         }
     return plan, normalized, None
+
+
+APPROVAL_REQUEST_SORT_ORDERS = {
+    "newest": "create_date desc, id desc",
+    "oldest": "create_date asc, id asc",
+    "risk": None,  # handled in Python — see approval_requests()
+}
+
+APPROVAL_RISK_RANK = {"high": 3, "medium": 2, "low": 1}
 
 
 def approval_request_domain(payload):

@@ -213,6 +213,14 @@ const TOOLS = [
           description: "Filter for list action",
           default: "pending",
         },
+        sort: {
+          type: "string",
+          enum: ["newest", "oldest", "risk"],
+          description:
+            "List ordering: newest (default), oldest (oldest-pending-first, for an operator queue), " +
+            "or risk (highest-risk first, ties broken oldest-first)",
+          default: "newest",
+        },
       },
     },
   },
@@ -982,9 +990,10 @@ async function callTool(name, args) {
     case "odoo_approval_requests": {
       const { action = "list", status_filter = "pending", ...rest } = args;
       if (action === "list") {
-        return callOdoo("/agentic/v1/approval_requests", { status: status_filter });
+        const status = status_filter === "all" ? undefined : status_filter;
+        return callOdoo("/agentic/v1/approval_requests", { action, status, ...rest });
       }
-      return callOdoo("/agentic/v1/approval_requests", rest);
+      return callOdoo("/agentic/v1/approval_requests", { action, ...rest });
     }
 
     case "odoo_audit_logs":
@@ -1121,7 +1130,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.53.0",
+        version: "19.0.1.54.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

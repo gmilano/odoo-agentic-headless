@@ -1689,3 +1689,36 @@ class TestApprovalRequestsDispatch(_ControllerDispatchTestCase):
         for item in body["approval_requests"]:
             self.assertIn("plan", item)
             self.assertIn("normalized_operations", item)
+
+    def test_list_invalid_sort_returns_400(self):
+        self._authed_request(body={"action": "list", "sort": "newest-first"})
+        response = self.controller.approval_requests()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_sort")
+
+    def _create_approval_with_risk(self, risk, goal):
+        self._authed_request(body={
+            "action": "create",
+            "goal": goal,
+            "risk": risk,
+            "operations": [{"operation": "search_read", "payload": {"model": "res.partner"}}],
+        })
+        body = self._body(self.controller.approval_requests())
+        return body["approval_request"]["approval_reference"]
+
+    def test_list_sort_oldest_orders_by_create_date_ascending(self):
+        older_ref = self._create_approval()
+        newer_ref = self._create_approval()
+        self._authed_request(body={"action": "list", "sort": "oldest", "limit": 100})
+        body = self._body(self.controller.approval_requests())
+        refs = [item["approval_reference"] for item in body["approval_requests"]]
+        self.assertLess(refs.index(older_ref), refs.index(newer_ref))
+
+    def test_list_sort_risk_orders_high_before_low_regardless_of_age(self):
+        low_ref = self._create_approval_with_risk("low", "AH-0176 low risk, created first")
+        high_ref = self._create_approval_with_risk("high", "AH-0176 high risk, created second")
+        self._authed_request(body={"action": "list", "sort": "risk", "limit": 100})
+        body = self._body(self.controller.approval_requests())
+        refs = [item["approval_reference"] for item in body["approval_requests"]]
+        self.assertLess(refs.index(high_ref), refs.index(low_ref))
