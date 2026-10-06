@@ -1597,6 +1597,47 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertEqual(body["companies"]["count"], baseline_count + 1)
         self.assertTrue(body["multi_company_active"])
 
+    def test_lists_company_scoped_read_endpoints(self):
+        # AH-0177: `multi_company_readiness` used to claim, unconditionally,
+        # that no endpoint accepted a company_id filter — false since
+        # AH-0139/AH-0140/AH-0158 wired `resolve_company_scope()` into all
+        # eleven comprehension endpoints. Pin the honest list down so a
+        # future endpoint that adopts scoping (or a regression that removes
+        # it) is caught here rather than only in the stale prose.
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("nl_search", body["read_endpoints_company_scoped"])
+        self.assertIn("entity_summary", body["read_endpoints_company_scoped"])
+        self.assertIn("business_snapshot", body["read_endpoints_company_scoped"])
+        self.assertEqual(len(body["read_endpoints_company_scoped"]), 11)
+
+    def test_single_company_gaps_do_not_claim_endpoints_are_unscoped(self):
+        # With only one company, `gaps` should be empty — and even when a
+        # second company exists (asserted in the sibling test below via the
+        # narrative/gaps text), nothing should say "no endpoint accepts a
+        # company_id filter" or "no company_id filter" anymore.
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        for gap in body["gaps"]:
+            self.assertNotIn("no endpoint accepts a company_id filter", gap)
+        self.assertNotIn("no endpoint accepts a company_id filter", body["narrative"])
+        self.assertNotIn("no company_id filter", body["narrative"])
+
+    def test_second_company_gaps_describe_session_switching_not_missing_scoping(self):
+        self.env["res.company"].create({"name": "AH-0177 Readiness Second Co"})
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["multi_company_active"])
+        joined_gaps = " ".join(body["gaps"])
+        self.assertIn("switching", joined_gaps)
+        self.assertNotIn("aggregate records across ALL companies", joined_gaps)
+
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestApprovalRequestsDispatch(_ControllerDispatchTestCase):

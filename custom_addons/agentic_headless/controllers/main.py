@@ -1640,19 +1640,32 @@ class AgenticHeadlessController(http.Controller):
         company_scoped_models = [item for item in model_checks if item["has_company_id"]]
         multi_company_active = len(companies) > 1
 
+        # AH-0177: this diagnostic used to unconditionally claim that no
+        # endpoint accepted a company_id filter and that every comprehension
+        # read aggregated across all companies. That was true when the check
+        # was written (AH-0137-era), but AH-0139/AH-0140/AH-0158 since added
+        # `resolve_company_scope()` to all eleven endpoints in
+        # `COMPANY_SCOPED_READ_ENDPOINTS`, and AH-0153/AH-0159 added the
+        # write-path counterpart (`apply_create_company_default` /
+        # `foreign_company_records`). An agent calling this endpoint to
+        # decide whether company scoping is safe to rely on was being told
+        # the opposite of the truth. Report what is actually true instead.
         gaps = []
         if multi_company_active:
             gaps.append(
-                "More than one res.company exists, but every comprehension/read endpoint in this addon "
-                "queries models via sudo() without an explicit company_id domain filter, so "
-                "business_snapshot, business_events, business_cockpit, nl_search, and entity_summary "
-                "responses aggregate records across ALL companies rather than scoping to the caller's "
-                "active company."
+                "Every API-key-authenticated request resolves to a single Odoo company "
+                "(request.env.company, fixed per server/user, not chosen by the caller's bearer "
+                "token or permission profile). Scoped endpoints let a caller pass company_id to "
+                "inspect a specific company per-call, but there is no concept of a caller 'switching' "
+                "their session's active company, and no endpoint lists which company ids a given API "
+                "key/profile is allowed to request — a profile-level company allowlist does not exist."
             )
         if company_scoped_models:
             gaps.append(
-                f"{len(company_scoped_models)} tracked model(s) carry a company_id field but no endpoint "
-                "accepts a company_id filter parameter or resolves one from request.env.company.id."
+                "Write-path company targeting (create/execute_plan) only supports setting "
+                "values['company_id'] explicitly on the record being created; there is no equivalent "
+                "of resolve_company_scope's company_id/all_companies convenience for writes, by design "
+                "(AH-0159) since it is an authorization boundary rather than a read convenience."
             )
 
         return json_response({
@@ -1671,6 +1684,7 @@ class AgenticHeadlessController(http.Controller):
                 "unscoped_count": len(model_checks) - len(company_scoped_models),
                 "details": model_checks,
             },
+            "read_endpoints_company_scoped": sorted(COMPANY_SCOPED_READ_ENDPOINTS),
             "gaps": gaps,
             "narrative": multi_company_readiness_narrative(companies, multi_company_active, company_scoped_models, gaps),
         })
@@ -4613,6 +4627,30 @@ def model_snapshot(model_name, domain_name, requested_fields, sample_limit, comp
         "sample": sample,
         "company_scoped": company_scoped,
     }
+
+
+COMPANY_SCOPED_READ_ENDPOINTS = [
+    "business_snapshot",
+    "business_events",
+    "business_cockpit",
+    "audit_query",
+    "agent_context",
+    "agent_digest",
+    "nl_search",
+    "entity_summary",
+    "batch_entity_summary",
+    "context_primer",
+    "entity_timeline",
+]
+"""Endpoints that call `resolve_company_scope(payload)` and so accept an
+explicit `company_id` (or `all_companies: true`) to control which company's
+records a read response covers. Kept as an explicit list (rather than
+introspecting the controller at runtime) so `multi_company_readiness` and its
+tests have one canonical, human-reviewable source of truth to update whenever
+a new comprehension endpoint adopts company scoping — mirrors how
+`ERP_MODEL_CATALOG` is a hand-maintained list rather than a model registry
+scan. AH-0177: `multi_company_readiness` used to claim none of these
+endpoints existed; this list is what keeps that diagnostic honest."""
 
 
 def resolve_company_scope(payload):
@@ -7859,12 +7897,17 @@ def multi_company_readiness_narrative(companies, multi_company_active, company_s
     scoped_domains = ", ".join(sorted({item["domain"] for item in company_scoped_models})) or "none"
     parts = [
         f"{len(companies)} companies exist in this database ({', '.join(c['name'] for c in companies)}).",
-        f"{len(company_scoped_models)} tracked ERP model(s) are company-scoped in Odoo ({scoped_domains}) "
-        "but every agentic_headless read endpoint currently reads via sudo() with no company_id filter, "
-        "so responses mix data from every company.",
+        f"{len(company_scoped_models)} tracked ERP model(s) are company-scoped in Odoo ({scoped_domains}). "
+        f"{len(COMPANY_SCOPED_READ_ENDPOINTS)} comprehension endpoints already accept a company_id filter "
+        "(or all_companies: true) via resolve_company_scope, and create/execute_plan honor an explicit "
+        "values['company_id'] on write, so per-call company targeting is not the open gap it once was.",
     ]
     if gaps:
-        parts.append("This is a real multi-company readiness gap, not yet a blocking bug for single-company demos.")
+        parts.append(
+            "The remaining gap is session-level: a caller cannot 'switch' their active company once, "
+            "then issue calls without repeating company_id, and there is no profile-level allowlist of "
+            "which companies an API key may target."
+        )
     return " ".join(parts)
 
 
