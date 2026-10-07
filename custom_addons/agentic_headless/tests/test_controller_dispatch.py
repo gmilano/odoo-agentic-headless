@@ -15,6 +15,7 @@ _ENV_KEYS = (
     "AGENTIC_HEADLESS_API_KEY",
     "AGENTIC_HEADLESS_API_KEYS",
     "AGENTIC_HEADLESS_PROFILE",
+    "AGENTIC_HEADLESS_COMPANY_ALLOWLIST",
 )
 
 
@@ -1637,6 +1638,47 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         joined_gaps = " ".join(body["gaps"])
         self.assertIn("switching", joined_gaps)
         self.assertNotIn("aggregate records across ALL companies", joined_gaps)
+
+    def test_unconfigured_allowlist_reports_not_configured_and_names_gap(self):
+        # AH-0178: before AGENTIC_HEADLESS_COMPANY_ALLOWLIST exists for any
+        # key, multi_company_readiness should say so explicitly (once a
+        # second company makes the gap relevant) rather than silently
+        # omitting the new company_allowlist block.
+        self.env["res.company"].create({"name": "AH-0178 Readiness Second Co"})
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(body["company_allowlist"]["configured"])
+        self.assertIsNone(body["company_allowlist"]["caller_allowed_companies"])
+        joined_gaps = " ".join(body["gaps"])
+        self.assertIn("company allowlist", joined_gaps)
+
+    def test_configured_allowlist_reports_caller_allowed_companies(self):
+        other = self.env["res.company"].create({"name": "AH-0178 Readiness Second Co"})
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"correct-key:{other.id}"
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_allowlist"]["configured"])
+        self.assertEqual(body["company_allowlist"]["caller_allowed_companies"], [other.id])
+        joined_gaps = " ".join(body["gaps"])
+        self.assertNotIn("No API key currently has a company allowlist", joined_gaps)
+
+    def test_configured_allowlist_denies_disallowed_company_on_other_endpoints(self):
+        # Prove the allowlist is actually enforced end-to-end through
+        # resolve_company_scope on a real comprehension route, not just
+        # reported by the diagnostic. business_snapshot is the oldest/most
+        # basic consumer of resolve_company_scope.
+        home = self.env.company
+        other = self.env["res.company"].create({"name": "AH-0178 Denied Co"})
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"correct-key:{home.id}"
+        self._authed_request(body={"company_id": other.id})
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "company_not_allowed")
 
 
 @tagged("agentic_headless", "post_install", "-at_install")

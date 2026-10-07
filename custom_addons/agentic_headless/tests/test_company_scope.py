@@ -1,4 +1,5 @@
 import json
+import os
 
 from unittest.mock import patch
 
@@ -19,24 +20,49 @@ class _CompanyScopeTestCase(TransactionCase):
     (which read request.env / request.env.company) can run inside a plain
     TransactionCase, mirroring the pattern established in
     test_prune_audit_logs_guard.py.
+
+    AH-0178: resolve_company_scope() now also reads request.httprequest.headers
+    (via company_allowlist_for_request()/request_bearer_token()) to enforce
+    AGENTIC_HEADLESS_COMPANY_ALLOWLIST, so the stub needs an `httprequest`
+    with an (empty, by default) headers dict -- mirrors the stub pattern in
+    test_permission_profiles.py. The env var is cleared per-test so a real
+    allowlist set in the host/container environment cannot leak in.
     """
 
     def setUp(self):
         super().setUp()
+
+        class _HttpRequestStub:
+            def __init__(self):
+                self.headers = {}
 
         class _RequestStub:
             pass
 
         self.request_stub = _RequestStub()
         self.request_stub.env = self.env
+        self.request_stub.httprequest = _HttpRequestStub()
         patcher = patch.object(agentic_main, "request", self.request_stub)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+        self._saved_allowlist_env = os.environ.get("AGENTIC_HEADLESS_COMPANY_ALLOWLIST")
+        os.environ.pop("AGENTIC_HEADLESS_COMPANY_ALLOWLIST", None)
+        self.addCleanup(self._restore_allowlist_env)
 
         self.active_company = self.env.company
         self.other_company = self.env["res.company"].create({
             "name": "AH-0156 Test Foreign Co",
         })
+
+    def _restore_allowlist_env(self):
+        if self._saved_allowlist_env is None:
+            os.environ.pop("AGENTIC_HEADLESS_COMPANY_ALLOWLIST", None)
+        else:
+            os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = self._saved_allowlist_env
+
+    def _set_headers(self, **headers):
+        self.request_stub.httprequest.headers = dict(headers)
 
 
 @tagged("agentic_headless", "post_install", "-at_install")
@@ -276,3 +302,103 @@ class TestCompanyScopeCheck(_CompanyScopeTestCase):
             "available": False,
             "has_company_id": None,
         })
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestCompanyAllowlist(_CompanyScopeTestCase):
+    """AH-0178: AGENTIC_HEADLESS_COMPANY_ALLOWLIST locks a bearer token to a
+    fixed set of company ids it may request via resolve_company_scope's
+    company_id / all_companies params. Unset/no-entry-for-this-token means
+    unrestricted (feature is entirely opt-in, same default as before this
+    change existed).
+    """
+
+    def test_unset_env_does_not_restrict_any_token(self):
+        self._set_headers(Authorization="Bearer any-token")
+        scope = resolve_company_scope({"company_id": self.other_company.id})
+        self.assertIsNone(scope["error"])
+        self.assertEqual(scope["report"]["company_id"], self.other_company.id)
+
+    def test_unset_env_does_not_restrict_all_companies(self):
+        self._set_headers(Authorization="Bearer any-token")
+        scope = resolve_company_scope({"all_companies": True})
+        self.assertIsNone(scope["error"])
+        self.assertIsNone(scope["domain_clause"])
+
+    def test_token_with_no_allowlist_entry_is_unrestricted(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"other-key:{self.other_company.id}"
+        self._set_headers(Authorization="Bearer not-in-the-map")
+        scope = resolve_company_scope({"company_id": self.other_company.id})
+        self.assertIsNone(scope["error"])
+        self.assertEqual(scope["report"]["company_id"], self.other_company.id)
+
+    def test_allowed_company_id_passes(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"k1:{self.other_company.id}"
+        self._set_headers(Authorization="Bearer k1")
+        scope = resolve_company_scope({"company_id": self.other_company.id})
+        self.assertIsNone(scope["error"])
+        self.assertEqual(scope["report"]["company_id"], self.other_company.id)
+
+    def test_disallowed_company_id_is_rejected(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"k1:{self.active_company.id}"
+        self._set_headers(Authorization="Bearer k1")
+        scope = resolve_company_scope({"company_id": self.other_company.id})
+        self.assertIsNotNone(scope["error"])
+        self.assertEqual(scope["error"].status_code, 403)
+        body = json.loads(scope["error"].get_data(as_text=True))
+        self.assertEqual(body["error"]["code"], "company_not_allowed")
+        self.assertIsNone(scope["domain_clause"])
+
+    def test_disallowed_default_active_company_is_rejected(self):
+        # No explicit company_id -- resolve_company_scope defaults to the
+        # caller's active company, which must still be checked against the
+        # allowlist (a token locked to "only company 999" should not get a
+        # free pass just because it omitted company_id).
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"k1:{self.other_company.id}"
+        self._set_headers(Authorization="Bearer k1")
+        scope = resolve_company_scope({})
+        self.assertIsNotNone(scope["error"])
+        self.assertEqual(scope["error"].status_code, 403)
+
+    def test_wildcard_allows_any_company_id(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = "k1:*"
+        self._set_headers(Authorization="Bearer k1")
+        scope = resolve_company_scope({"company_id": self.other_company.id})
+        self.assertIsNone(scope["error"])
+        self.assertEqual(scope["report"]["company_id"], self.other_company.id)
+
+    def test_wildcard_allows_all_companies_true(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = "k1:*"
+        self._set_headers(Authorization="Bearer k1")
+        scope = resolve_company_scope({"all_companies": True})
+        self.assertIsNone(scope["error"])
+        self.assertIsNone(scope["domain_clause"])
+
+    def test_non_wildcard_allowlist_rejects_all_companies_true(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"k1:{self.other_company.id}"
+        self._set_headers(Authorization="Bearer k1")
+        scope = resolve_company_scope({"all_companies": True})
+        self.assertIsNotNone(scope["error"])
+        self.assertEqual(scope["error"].status_code, 403)
+        body = json.loads(scope["error"].get_data(as_text=True))
+        self.assertEqual(body["error"]["code"], "company_not_allowed")
+
+    def test_multiple_allowed_ids_pipe_separated(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = (
+            f"k1:{self.active_company.id}|{self.other_company.id}"
+        )
+        self._set_headers(Authorization="Bearer k1")
+        for company in (self.active_company, self.other_company):
+            with self.subTest(company_id=company.id):
+                scope = resolve_company_scope({"company_id": company.id})
+                self.assertIsNone(scope["error"])
+
+    def test_multiple_key_entries_comma_separated(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = (
+            f"k1:{self.active_company.id},k2:{self.other_company.id}"
+        )
+        self._set_headers(Authorization="Bearer k2")
+        denied = resolve_company_scope({"company_id": self.active_company.id})
+        self.assertIsNotNone(denied["error"])
+        allowed = resolve_company_scope({"company_id": self.other_company.id})
+        self.assertIsNone(allowed["error"])

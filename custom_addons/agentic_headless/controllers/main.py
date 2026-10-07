@@ -1639,6 +1639,13 @@ class AgenticHeadlessController(http.Controller):
         ]
         company_scoped_models = [item for item in model_checks if item["has_company_id"]]
         multi_company_active = len(companies) > 1
+        allowlist_configured, caller_allowed = company_allowlist_for_request()
+        if caller_allowed == "*":
+            caller_allowed_report = "*"
+        elif caller_allowed is None:
+            caller_allowed_report = None
+        else:
+            caller_allowed_report = sorted(caller_allowed)
 
         # AH-0177: this diagnostic used to unconditionally claim that no
         # endpoint accepted a company_id filter and that every comprehension
@@ -1657,9 +1664,20 @@ class AgenticHeadlessController(http.Controller):
                 "(request.env.company, fixed per server/user, not chosen by the caller's bearer "
                 "token or permission profile). Scoped endpoints let a caller pass company_id to "
                 "inspect a specific company per-call, but there is no concept of a caller 'switching' "
-                "their session's active company, and no endpoint lists which company ids a given API "
-                "key/profile is allowed to request — a profile-level company allowlist does not exist."
+                "their session's active company and repeating company_id on every call is still "
+                "required."
             )
+            # AH-0178: AGENTIC_HEADLESS_COMPANY_ALLOWLIST now lets an operator
+            # lock a bearer token to a fixed set of company ids (enforced in
+            # resolve_company_scope). Only call out the gap while the feature
+            # is unconfigured — once in use, report what is actually in force
+            # for the token on this request instead of claiming it is absent.
+            if not allowlist_configured:
+                gaps.append(
+                    "No API key currently has a company allowlist configured "
+                    "(AGENTIC_HEADLESS_COMPANY_ALLOWLIST is unset), so any key may request any "
+                    "company_id or all_companies: true."
+                )
         if company_scoped_models:
             gaps.append(
                 "Write-path company targeting (create/execute_plan) only supports setting "
@@ -1685,8 +1703,14 @@ class AgenticHeadlessController(http.Controller):
                 "details": model_checks,
             },
             "read_endpoints_company_scoped": sorted(COMPANY_SCOPED_READ_ENDPOINTS),
+            "company_allowlist": {
+                "configured": allowlist_configured,
+                "caller_allowed_companies": caller_allowed_report,
+            },
             "gaps": gaps,
-            "narrative": multi_company_readiness_narrative(companies, multi_company_active, company_scoped_models, gaps),
+            "narrative": multi_company_readiness_narrative(
+                companies, multi_company_active, company_scoped_models, gaps, allowlist_configured
+            ),
         })
 
     @http.route(
@@ -4417,6 +4441,73 @@ def parse_api_key_map():
     return result
 
 
+def parse_company_allowlist_map():
+    """Parse AGENTIC_HEADLESS_COMPANY_ALLOWLIST into a ``{token: allowed}`` dict.
+
+    Format: ``KEY1:1|2,KEY2:*,KEY3:3`` — comma separates per-key entries
+    (mirrors AGENTIC_HEADLESS_API_KEYS), pipe separates multiple company ids
+    within one key's allowlist. ``*`` means the key may target any company,
+    including ``all_companies: true``. Returns an empty dict when the env
+    var is absent or empty, meaning no caller is restricted (back-compat:
+    the feature is entirely opt-in).
+
+    AH-0178: closes the "no profile-level company allowlist" gap named in
+    AH-0177's multi_company_readiness rewrite — a bearer token can now be
+    locked to a fixed set of companies it may request via `company_id` or
+    `all_companies`, independent of which permission profile it is bound to.
+    """
+    raw = os.getenv("AGENTIC_HEADLESS_COMPANY_ALLOWLIST", "").strip()
+    if not raw:
+        return {}
+    result = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if ":" not in entry:
+            continue
+        token, allowed_raw = entry.split(":", 1)
+        token, allowed_raw = token.strip(), allowed_raw.strip()
+        if not token or not allowed_raw:
+            continue
+        if allowed_raw == "*":
+            result[token] = "*"
+            continue
+        ids = set()
+        for piece in allowed_raw.split("|"):
+            piece = piece.strip()
+            if not piece:
+                continue
+            try:
+                ids.add(int(piece))
+            except ValueError:
+                continue
+        if ids:
+            result[token] = ids
+    return result
+
+
+def request_bearer_token():
+    """Return the bearer token presented on this request, or '' if absent."""
+    header = request.httprequest.headers.get("Authorization", "")
+    return header.removeprefix("Bearer ").strip()
+
+
+def company_allowlist_for_request():
+    """Return (configured, allowed) for the token on this request.
+
+    ``configured`` is True when AGENTIC_HEADLESS_COMPANY_ALLOWLIST has at
+    least one entry (the feature is in use at all). ``allowed`` is ``"*"``
+    (any company), a ``set`` of allowed company ids, or ``None`` when this
+    specific token has no entry in the map (defaults to unrestricted, same
+    as when the feature is off entirely — an allowlist only narrows tokens
+    it explicitly names).
+    """
+    allowlist_map = parse_company_allowlist_map()
+    if not allowlist_map:
+        return False, None
+    token = request_bearer_token()
+    return True, allowlist_map.get(token)
+
+
 def require_api_key():
     """Authenticate the request bearer token.
 
@@ -4668,7 +4759,23 @@ def resolve_company_scope(payload):
     AH-0139 follow-up ("extract into a shared helper once a second endpoint
     needs it"). Any endpoint scoping models by company_id should call this.
     """
+    _allowlist_configured, _caller_allowed = company_allowlist_for_request()
+
     if payload.get("all_companies"):
+        if _caller_allowed is not None and _caller_allowed != "*":
+            return {
+                "domain_clause": None,
+                "error": json_error(
+                    "company_not_allowed",
+                    "This API key's company allowlist does not permit all_companies: true.",
+                    403,
+                ),
+                "report": {
+                    "scoped": False,
+                    "company_id": None,
+                    "reason": "all_companies denied by company allowlist",
+                },
+            }
         return {
             "domain_clause": None,
             "error": None,
@@ -4733,6 +4840,26 @@ def resolve_company_scope(payload):
                 "scoped": False,
                 "company_id": None,
                 "reason": "no active company available",
+            },
+        }
+
+    if (
+        _caller_allowed is not None
+        and _caller_allowed != "*"
+        and company_id not in _caller_allowed
+    ):
+        return {
+            "domain_clause": None,
+            "error": json_error(
+                "company_not_allowed",
+                f"This API key's company allowlist does not permit company_id {company_id}.",
+                403,
+            ),
+            "report": {
+                "scoped": False,
+                "company_id": None,
+                "requested_company_id": requested_company_id,
+                "reason": "company_id denied by company allowlist",
             },
         }
 
@@ -7887,7 +8014,9 @@ def company_scope_check(model_name, domain_name):
     }
 
 
-def multi_company_readiness_narrative(companies, multi_company_active, company_scoped_models, gaps):
+def multi_company_readiness_narrative(
+    companies, multi_company_active, company_scoped_models, gaps, allowlist_configured=False
+):
     if not multi_company_active:
         return (
             f"Only {len(companies)} company record exists in this database, so cross-company data "
@@ -7902,11 +8031,16 @@ def multi_company_readiness_narrative(companies, multi_company_active, company_s
         "(or all_companies: true) via resolve_company_scope, and create/execute_plan honor an explicit "
         "values['company_id'] on write, so per-call company targeting is not the open gap it once was.",
     ]
+    if allowlist_configured:
+        parts.append(
+            "AGENTIC_HEADLESS_COMPANY_ALLOWLIST is configured, so at least one API key is locked to a "
+            "fixed set of company ids it may request via company_id/all_companies (see "
+            "company_allowlist.caller_allowed_companies for the token on this request)."
+        )
     if gaps:
         parts.append(
             "The remaining gap is session-level: a caller cannot 'switch' their active company once, "
-            "then issue calls without repeating company_id, and there is no profile-level allowlist of "
-            "which companies an API key may target."
+            "then issue calls without repeating company_id."
         )
     return " ".join(parts)
 
