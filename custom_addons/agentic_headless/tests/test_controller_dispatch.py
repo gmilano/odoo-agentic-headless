@@ -1628,7 +1628,7 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertNotIn("no endpoint accepts a company_id filter", body["narrative"])
         self.assertNotIn("no company_id filter", body["narrative"])
 
-    def test_second_company_gaps_describe_session_switching_not_missing_scoping(self):
+    def test_second_company_gaps_do_not_claim_missing_scoping(self):
         self.env["res.company"].create({"name": "AH-0177 Readiness Second Co"})
         self._authed_request(body={})
         response = self.controller.multi_company_readiness()
@@ -1636,8 +1636,21 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(body["multi_company_active"])
         joined_gaps = " ".join(body["gaps"])
-        self.assertIn("switching", joined_gaps)
         self.assertNotIn("aggregate records across ALL companies", joined_gaps)
+
+    def test_narrative_names_switch_company_as_the_session_switching_answer(self):
+        # AH-0179: multi_company_readiness used to call session-level company
+        # switching the "remaining gap" in its narrative. Now that
+        # /agentic/v1/switch_company exists, the narrative should point at
+        # it instead of describing switching as unsolved.
+        self.env["res.company"].create({"name": "AH-0179 Readiness Second Co"})
+        self._authed_request(body={})
+        response = self.controller.multi_company_readiness()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("switch_company", body["narrative"])
+        self.assertTrue(body["switch_company"]["available"])
+        self.assertEqual(body["switch_company"]["endpoint"], "/agentic/v1/switch_company")
 
     def test_unconfigured_allowlist_reports_not_configured_and_names_gap(self):
         # AH-0178: before AGENTIC_HEADLESS_COMPANY_ALLOWLIST exists for any
@@ -1676,6 +1689,105 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"correct-key:{home.id}"
         self._authed_request(body={"company_id": other.id})
         response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "company_not_allowed")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestSwitchCompanyDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/switch_company` (AH-0179): mints a short-lived
+    company_cursor and proves it is actually usable, end-to-end at the
+    bound-route level, on a real company-scoped endpoint
+    (business_snapshot) instead of only unit-testing the helper functions.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"company_id": self.env.company.id})
+        response = self.controller.switch_company()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_company_id_and_all_companies_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.switch_company()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_company_id")
+
+    def test_unknown_company_id_returns_404(self):
+        self._authed_request(body={"company_id": 999999})
+        response = self.controller.switch_company()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "unknown_company")
+
+    def test_valid_company_id_mints_cursor(self):
+        self._authed_request(body={"company_id": self.env.company.id})
+        response = self.controller.switch_company()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["cursor"])
+        self.assertEqual(body["company_id"], self.env.company.id)
+        self.assertFalse(body["all_companies"])
+        self.assertEqual(body["ttl_seconds"], 900)
+
+    def test_all_companies_mints_cursor_with_no_company_id(self):
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.switch_company()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["all_companies"])
+        self.assertIsNone(body["company_id"])
+
+    def test_minted_cursor_scopes_business_snapshot_to_target_company(self):
+        other = self.env["res.company"].create({"name": "AH-0179 Switch Target Co"})
+        self._authed_request(body={"company_id": other.id})
+        mint_response = self._body(self.controller.switch_company())
+        cursor = mint_response["cursor"]
+
+        self._authed_request(body={"company_cursor": cursor})
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["company_scope"]["company_id"], other.id)
+
+    def test_cursor_rejected_when_replayed_with_different_bearer_token(self):
+        self._authed_request(body={"company_id": self.env.company.id})
+        mint_response = self._body(self.controller.switch_company())
+        cursor = mint_response["cursor"]
+
+        self._set_request(body={"company_cursor": cursor}, headers={"Authorization": "Bearer other-key"})
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "other-key"
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_company_cursor")
+
+    def test_disallowed_company_id_rejected_by_allowlist(self):
+        other = self.env["res.company"].create({"name": "AH-0179 Disallowed Co"})
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"correct-key:{self.env.company.id}"
+        self._authed_request(body={"company_id": other.id})
+        response = self.controller.switch_company()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "company_not_allowed")
+
+    def test_disallowed_all_companies_rejected_by_allowlist(self):
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"correct-key:{self.env.company.id}"
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.switch_company()
         body = self._body(response)
         self.assertEqual(response.status_code, 403)
         self.assertEqual(body["error"]["code"], "company_not_allowed")

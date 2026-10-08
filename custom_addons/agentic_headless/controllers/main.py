@@ -1,4 +1,7 @@
+import base64
 import copy
+import hashlib
+import hmac
 import json
 import os
 import time
@@ -18,6 +21,7 @@ SNAPSHOT_SAMPLE_LIMIT = 3
 MAX_LOG_JSON_CHARS = 20000
 MAX_AUDIT_LOG_LIMIT = 200
 AUDIT_LOG_RETENTION_DAYS = 90
+COMPANY_CURSOR_TTL_SECONDS = 900
 
 ALLOWED_OPERATIONS = [
     {
@@ -284,6 +288,24 @@ ALLOWED_OPERATIONS = [
         ),
     },
     {
+        "name": "switch_company",
+        "endpoint": "/agentic/v1/switch_company",
+        "method": "POST",
+        "risk": "low",
+        "effect": "mint_short_lived_company_scope_cursor",
+        "executes": False,
+        "notes": (
+            "Closes the 'session-level company switching' gap multi_company_readiness used to name: "
+            "send 'company_id' (or 'all_companies': true) and get back an opaque 'cursor' string, valid "
+            "for AGENTIC_HEADLESS_COMPANY_CURSOR_TTL_SECONDS (default 900s) and bound to the bearer token "
+            "that requested it. Validates the target company against AGENTIC_HEADLESS_COMPANY_ALLOWLIST "
+            "the same way resolve_company_scope does, so the cursor can never grant more than an explicit "
+            "company_id would. Echo the cursor back as 'company_cursor' in the JSON body of any endpoint "
+            "listed in multi_company_readiness's read_endpoints_company_scoped, instead of repeating "
+            "company_id on every call. No side effects — mints a signed value, writes nothing."
+        ),
+    },
+    {
         "name": "create",
         "endpoint": "/agentic/v1/create",
         "method": "POST",
@@ -443,6 +465,8 @@ READ_ONLY_OPERATIONS = {
     "watchlist",
     "diff_summary",
     "saas_onboarding",
+    # switch_company mints a signed cursor string; it reads/writes no business record
+    "switch_company",
 }
 STATE_SENSITIVE_FIELDS = {
     "state",
@@ -491,6 +515,7 @@ READ_PLAN_OPERATION_NAMES = {
     "diff_summary",
     "saas_onboarding",
     "multi_company_readiness",
+    "switch_company",
 }
 PERMISSION_PROFILES = {
     "executive": {
@@ -1659,14 +1684,13 @@ class AgenticHeadlessController(http.Controller):
         # the opposite of the truth. Report what is actually true instead.
         gaps = []
         if multi_company_active:
-            gaps.append(
-                "Every API-key-authenticated request resolves to a single Odoo company "
-                "(request.env.company, fixed per server/user, not chosen by the caller's bearer "
-                "token or permission profile). Scoped endpoints let a caller pass company_id to "
-                "inspect a specific company per-call, but there is no concept of a caller 'switching' "
-                "their session's active company and repeating company_id on every call is still "
-                "required."
-            )
+            # AH-0179: `/agentic/v1/switch_company` now closes the "no concept
+            # of a caller switching their session's active company" gap this
+            # used to name unconditionally — a caller can mint a short-lived
+            # company_cursor once and echo it on every scoped call instead of
+            # repeating company_id. Nothing to report here anymore; left as a
+            # comment (not a gaps.append) as a pointer for the next reader,
+            # mirroring how AH-0178 handled the allowlist gap below.
             # AH-0178: AGENTIC_HEADLESS_COMPANY_ALLOWLIST now lets an operator
             # lock a bearer token to a fixed set of company ids (enforced in
             # resolve_company_scope). Only call out the gap while the feature
@@ -1707,9 +1731,106 @@ class AgenticHeadlessController(http.Controller):
                 "configured": allowlist_configured,
                 "caller_allowed_companies": caller_allowed_report,
             },
+            "switch_company": {
+                "available": True,
+                "endpoint": "/agentic/v1/switch_company",
+                "cursor_ttl_seconds": COMPANY_CURSOR_TTL_SECONDS,
+            },
             "gaps": gaps,
             "narrative": multi_company_readiness_narrative(
                 companies, multi_company_active, company_scoped_models, gaps, allowlist_configured
+            ),
+        })
+
+    @http.route(
+        "/agentic/v1/switch_company",
+        type="http",
+        auth="public",
+        methods=["POST"],
+        csrf=False,
+        cors="*",
+    )
+    def switch_company(self, **_kwargs):
+        """Mint a short-lived company_cursor (AH-0179).
+
+        Lets an agent resolve its company scope once (validated against
+        AGENTIC_HEADLESS_COMPANY_ALLOWLIST the same way resolve_company_scope
+        validates an explicit company_id) and echo the returned cursor back
+        as `company_cursor` on subsequent calls to any endpoint in
+        multi_company_readiness's read_endpoints_company_scoped, instead of
+        repeating company_id/all_companies on every call.
+        """
+        auth_error = require_api_key()
+        if auth_error:
+            return auth_error
+        permission_error = enforce_profile("switch_company")
+        if permission_error:
+            return permission_error
+
+        payload = read_json()
+        all_companies = bool(payload.get("all_companies"))
+        raw_company_id = payload.get("company_id")
+
+        if not all_companies and raw_company_id in (None, "", False):
+            return json_error(
+                "missing_company_id",
+                "Send 'company_id' (positive integer) or 'all_companies': true.",
+                400,
+            )
+
+        token = request_bearer_token()
+        allowlist_configured, caller_allowed = company_allowlist_for_request()
+        company_id = None
+        company_name = None
+
+        if all_companies:
+            if caller_allowed is not None and caller_allowed != "*":
+                return json_error(
+                    "company_not_allowed",
+                    "This API key's company allowlist does not permit all_companies: true.",
+                    403,
+                )
+        else:
+            company_id = optional_int(raw_company_id)
+            if company_id is None or company_id <= 0:
+                return json_error(
+                    "invalid_company_id",
+                    f"company_id must be a positive integer, got {raw_company_id!r}.",
+                    400,
+                )
+            if not model_exists("res.company"):
+                return json_error("company_model_unavailable", "res.company is not available.", 503)
+            company = request.env["res.company"].sudo().browse(company_id)
+            if not company.exists():
+                return json_error(
+                    "unknown_company", f"No res.company record with id {company_id} exists.", 404
+                )
+            if caller_allowed is not None and caller_allowed != "*" and company_id not in caller_allowed:
+                return json_error(
+                    "company_not_allowed",
+                    f"This API key's company allowlist does not permit company_id {company_id}.",
+                    403,
+                )
+            company_name = company.name
+
+        ttl_seconds = COMPANY_CURSOR_TTL_SECONDS
+        cursor = mint_company_cursor(company_id, all_companies, token, ttl_seconds)
+        expires_at = int(time.time()) + ttl_seconds
+
+        return json_response({
+            "ok": True,
+            "cursor": cursor,
+            "company_id": company_id,
+            "all_companies": all_companies,
+            "company_name": company_name,
+            "ttl_seconds": ttl_seconds,
+            "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at)),
+            "allowlist_configured": allowlist_configured,
+            "usage": (
+                "Echo this value back as 'company_cursor' in the JSON body of any endpoint listed in "
+                "multi_company_readiness's read_endpoints_company_scoped, instead of repeating company_id "
+                "on every call. Only valid for the bearer token that requested it, and expires after "
+                "ttl_seconds."
             ),
         })
 
@@ -4744,6 +4865,56 @@ scan. AH-0177: `multi_company_readiness` used to claim none of these
 endpoints existed; this list is what keeps that diagnostic honest."""
 
 
+def mint_company_cursor(company_id, all_companies, token, ttl_seconds=COMPANY_CURSOR_TTL_SECONDS):
+    """Mint an opaque, short-lived cursor binding a resolved company scope to
+    the bearer token that requested it (AH-0179, switch_company).
+
+    The cursor is stateless: it is signed with HMAC-SHA256 keyed on the
+    presented bearer token, so no server-side storage is needed and it can
+    only be replayed by the same token that minted it. Format before base64:
+    ``<company_id or ALL>:<expires_at_epoch>:<signature_hex>``.
+    """
+    expires_at = int(time.time()) + int(ttl_seconds)
+    scope_value = "ALL" if all_companies else str(company_id)
+    message = f"{scope_value}:{expires_at}"
+    signature = hmac.new(token.encode(), message.encode(), hashlib.sha256).hexdigest()[:32]
+    raw = f"{message}:{signature}"
+    return base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+def verify_company_cursor(cursor, token):
+    """Verify a cursor minted by mint_company_cursor().
+
+    Returns a dict: ``{"ok": True, "company_id": int|None, "all_companies": bool}``
+    on success, or ``{"ok": False, "code": "...", "message": "..."}`` on failure
+    (malformed, bad signature, wrong token, or expired).
+    """
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode()).decode()
+        scope_value, expires_at_raw, signature = raw.rsplit(":", 2)
+        expires_at = int(expires_at_raw)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return {"ok": False, "code": "invalid_company_cursor", "message": "Malformed company_cursor."}
+
+    message = f"{scope_value}:{expires_at}"
+    expected_signature = hmac.new(token.encode(), message.encode(), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(signature, expected_signature):
+        return {
+            "ok": False,
+            "code": "invalid_company_cursor",
+            "message": "company_cursor signature does not match the presented bearer token.",
+        }
+    if int(time.time()) > expires_at:
+        return {"ok": False, "code": "expired_company_cursor", "message": "company_cursor has expired."}
+
+    if scope_value == "ALL":
+        return {"ok": True, "company_id": None, "all_companies": True}
+    try:
+        return {"ok": True, "company_id": int(scope_value), "all_companies": False}
+    except ValueError:
+        return {"ok": False, "code": "invalid_company_cursor", "message": "Malformed company_cursor."}
+
+
 def resolve_company_scope(payload):
     """Resolve the company_id domain scope for a comprehension endpoint.
 
@@ -4758,7 +4929,42 @@ def resolve_company_scope(payload):
     domain-clause + report shape instead of duplicating this logic, per the
     AH-0139 follow-up ("extract into a shared helper once a second endpoint
     needs it"). Any endpoint scoping models by company_id should call this.
+
+    AH-0179: also accepts `company_cursor`, a short-lived signed value minted
+    by `/agentic/v1/switch_company`, as an alternative to repeating
+    `company_id`/`all_companies` on every call. When present it takes
+    precedence over an explicit `company_id` in the same payload (ambiguous
+    combinations are rejected rather than silently picking one). The decoded
+    scope still runs through the same allowlist/validation path below, so a
+    cursor can never grant more access than passing company_id directly
+    would have at call time.
     """
+    cursor_raw = payload.get("company_cursor")
+    if cursor_raw:
+        if payload.get("company_id") not in (None, "", False):
+            return {
+                "domain_clause": None,
+                "error": json_error(
+                    "ambiguous_company_scope",
+                    "Send either 'company_cursor' or 'company_id', not both.",
+                    400,
+                ),
+                "report": {"scoped": False, "company_id": None, "reason": "company_cursor and company_id both set"},
+            }
+        verified = verify_company_cursor(cursor_raw, request_bearer_token())
+        if not verified["ok"]:
+            return {
+                "domain_clause": None,
+                "error": json_error(verified["code"], verified["message"], 400),
+                "report": {"scoped": False, "company_id": None, "reason": verified["code"]},
+            }
+        payload = dict(payload)
+        payload.pop("company_cursor", None)
+        if verified["all_companies"]:
+            payload["all_companies"] = True
+        else:
+            payload["company_id"] = verified["company_id"]
+
     _allowlist_configured, _caller_allowed = company_allowlist_for_request()
 
     if payload.get("all_companies"):
@@ -8037,11 +8243,13 @@ def multi_company_readiness_narrative(
             "fixed set of company ids it may request via company_id/all_companies (see "
             "company_allowlist.caller_allowed_companies for the token on this request)."
         )
-    if gaps:
-        parts.append(
-            "The remaining gap is session-level: a caller cannot 'switch' their active company once, "
-            "then issue calls without repeating company_id."
-        )
+    # AH-0179: the "session-level switching" gap this used to name is closed —
+    # /agentic/v1/switch_company mints a short-lived company_cursor a caller
+    # can mint once and echo on every call instead of repeating company_id.
+    parts.append(
+        "A caller can mint a short-lived company_cursor via /agentic/v1/switch_company and echo it "
+        "back as 'company_cursor' on any scoped call instead of repeating company_id."
+    )
     return " ".join(parts)
 
 

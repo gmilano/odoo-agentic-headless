@@ -827,6 +827,33 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {}, required: [] },
   },
   {
+    name: "odoo_switch_company",
+    description:
+      "Mint a short-lived company_cursor: closes the 'session-level company switching' gap " +
+      "odoo_multi_company_readiness used to name. Send company_id (or all_companies: true) and get back " +
+      "an opaque cursor string, valid for ttl_seconds (default 900s) and bound to the bearer token that " +
+      "requested it. Validates the target company against AGENTIC_HEADLESS_COMPANY_ALLOWLIST the same way " +
+      "resolve_company_scope validates an explicit company_id, so the cursor can never grant more access. " +
+      "Echo the returned cursor back as 'company_cursor' in the arguments of any company-scoped tool " +
+      "(business_snapshot, business_events, business_cockpit, audit_query, agent_context, agent_digest, " +
+      "nl_search, entity_summary, batch_entity_summary, context_primer, entity_timeline) instead of " +
+      "repeating company_id on every call. No side effects.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        company_id: {
+          type: "integer",
+          description: "The res.company id to scope future calls to. Omit when using all_companies.",
+        },
+        all_companies: {
+          type: "boolean",
+          description: "Mint a cursor that opts out of company scoping entirely, instead of company_id.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
     name: "odoo_prune_audit_logs",
     description:
       "Enforce the retention_policy.expired_count diagnostic already surfaced by odoo_audit_logs / " +
@@ -1089,6 +1116,13 @@ async function callTool(name, args) {
     case "odoo_multi_company_readiness":
       return callOdoo("/agentic/v1/multi_company_readiness", {});
 
+    case "odoo_switch_company": {
+      const body = {};
+      if (args.company_id !== undefined) body.company_id = args.company_id;
+      if (args.all_companies !== undefined) body.all_companies = args.all_companies;
+      return callOdoo("/agentic/v1/switch_company", body);
+    }
+
     case "odoo_prune_audit_logs": {
       const body = {};
       if (args.retention_days !== undefined) body.retention_days = args.retention_days;
@@ -1130,7 +1164,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.54.0",
+        version: "19.0.1.62.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

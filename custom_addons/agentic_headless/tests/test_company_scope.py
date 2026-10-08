@@ -10,7 +10,9 @@ from odoo.addons.agentic_headless.controllers.main import (
     apply_create_company_default,
     company_scope_check,
     foreign_company_records,
+    mint_company_cursor,
     resolve_company_scope,
+    verify_company_cursor,
 )
 
 
@@ -402,3 +404,89 @@ class TestCompanyAllowlist(_CompanyScopeTestCase):
         self.assertIsNotNone(denied["error"])
         allowed = resolve_company_scope({"company_id": self.other_company.id})
         self.assertIsNone(allowed["error"])
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestCompanyCursor(_CompanyScopeTestCase):
+    """Native coverage for mint_company_cursor()/verify_company_cursor() and
+    their integration into resolve_company_scope() via `company_cursor`
+    (AH-0179, the `/agentic/v1/switch_company` endpoint's underlying
+    mechanism).
+    """
+
+    def test_mint_then_verify_round_trips_company_id(self):
+        cursor = mint_company_cursor(self.other_company.id, False, "tok-a", ttl_seconds=60)
+        verified = verify_company_cursor(cursor, "tok-a")
+        self.assertTrue(verified["ok"])
+        self.assertEqual(verified["company_id"], self.other_company.id)
+        self.assertFalse(verified["all_companies"])
+
+    def test_mint_then_verify_round_trips_all_companies(self):
+        cursor = mint_company_cursor(None, True, "tok-a", ttl_seconds=60)
+        verified = verify_company_cursor(cursor, "tok-a")
+        self.assertTrue(verified["ok"])
+        self.assertTrue(verified["all_companies"])
+        self.assertIsNone(verified["company_id"])
+
+    def test_verify_rejects_wrong_token(self):
+        cursor = mint_company_cursor(self.other_company.id, False, "tok-a", ttl_seconds=60)
+        verified = verify_company_cursor(cursor, "tok-b")
+        self.assertFalse(verified["ok"])
+        self.assertEqual(verified["code"], "invalid_company_cursor")
+
+    def test_verify_rejects_expired_cursor(self):
+        cursor = mint_company_cursor(self.other_company.id, False, "tok-a", ttl_seconds=-1)
+        verified = verify_company_cursor(cursor, "tok-a")
+        self.assertFalse(verified["ok"])
+        self.assertEqual(verified["code"], "expired_company_cursor")
+
+    def test_verify_rejects_malformed_cursor(self):
+        verified = verify_company_cursor("not-a-valid-cursor!!!", "tok-a")
+        self.assertFalse(verified["ok"])
+        self.assertEqual(verified["code"], "invalid_company_cursor")
+
+    def test_resolve_company_scope_accepts_valid_cursor(self):
+        self._set_headers(Authorization="Bearer tok-a")
+        cursor = mint_company_cursor(self.other_company.id, False, "tok-a", ttl_seconds=60)
+        scope = resolve_company_scope({"company_cursor": cursor})
+        self.assertIsNone(scope["error"])
+        self.assertTrue(scope["report"]["scoped"])
+        self.assertEqual(scope["report"]["company_id"], self.other_company.id)
+
+    def test_resolve_company_scope_accepts_all_companies_cursor(self):
+        self._set_headers(Authorization="Bearer tok-a")
+        cursor = mint_company_cursor(None, True, "tok-a", ttl_seconds=60)
+        scope = resolve_company_scope({"company_cursor": cursor})
+        self.assertIsNone(scope["error"])
+        self.assertIsNone(scope["domain_clause"])
+        self.assertFalse(scope["report"]["scoped"])
+
+    def test_resolve_company_scope_rejects_cursor_for_different_token(self):
+        cursor = mint_company_cursor(self.other_company.id, False, "tok-a", ttl_seconds=60)
+        self._set_headers(Authorization="Bearer tok-b")
+        scope = resolve_company_scope({"company_cursor": cursor})
+        self.assertIsNotNone(scope["error"])
+        self.assertEqual(scope["error"].status_code, 400)
+        body = json.loads(scope["error"].get_data(as_text=True))
+        self.assertEqual(body["error"]["code"], "invalid_company_cursor")
+
+    def test_resolve_company_scope_rejects_cursor_plus_company_id(self):
+        self._set_headers(Authorization="Bearer tok-a")
+        cursor = mint_company_cursor(self.other_company.id, False, "tok-a", ttl_seconds=60)
+        scope = resolve_company_scope({"company_cursor": cursor, "company_id": self.active_company.id})
+        self.assertIsNotNone(scope["error"])
+        self.assertEqual(scope["error"].status_code, 400)
+        body = json.loads(scope["error"].get_data(as_text=True))
+        self.assertEqual(body["error"]["code"], "ambiguous_company_scope")
+
+    def test_resolve_company_scope_cursor_still_honors_allowlist_at_use_time(self):
+        # Cursor minted while unrestricted; allowlist tightened afterwards
+        # (simulating an operator changing AGENTIC_HEADLESS_COMPANY_ALLOWLIST
+        # between mint and use) must still deny access at verify time.
+        self._set_headers(Authorization="Bearer tok-a")
+        cursor = mint_company_cursor(self.other_company.id, False, "tok-a", ttl_seconds=60)
+        os.environ["AGENTIC_HEADLESS_COMPANY_ALLOWLIST"] = f"tok-a:{self.active_company.id}"
+        scope = resolve_company_scope({"company_cursor": cursor})
+        self.assertIsNotNone(scope["error"])
+        body = json.loads(scope["error"].get_data(as_text=True))
+        self.assertEqual(body["error"]["code"], "company_not_allowed")
