@@ -588,6 +588,58 @@ class TestModuleInstallDispatch(_ControllerDispatchTestCase):
         self.assertEqual(body["status"], "approved_execution_disabled")
         self.assertEqual(approval.status, "approved", "must stay approved, not consumed, when the env flag is unset")
 
+    def test_dry_run_previews_without_touching_module_state_or_env_flag(self):
+        """AH-0180: dry_run=true on the approved execution call must preview the install
+        (same validation path as a real execution) without ever calling
+        button_immediate_install(), scheduling an ir.cron job, consuming the approval, or
+        requiring AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL to be set -- this is the one branch
+        of module_install that is safe to exercise end-to-end against the real shared dev
+        DB, since AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL stays unset for this whole test."""
+        self.assertIsNone(
+            os.environ.get("AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL"),
+            "setUp must not have the env flag set for this test to prove dry_run ignores it",
+        )
+        self._authed_request(body={"modules": ["hr"]})
+        submit_response = self.controller.module_install()
+        reference = self._body(submit_response)["approval_request"]["approval_reference"]
+        approval = self.env["agentic.approval.request"].search([("approval_reference", "=", reference)])
+        approval.write({"status": "approved"})
+
+        hr_module = self.env["ir.module.module"].sudo().search([("name", "=", "hr")], limit=1)
+        state_before = hr_module.state
+
+        self._authed_request(body={
+            "modules": ["hr"],
+            "approved": True,
+            "approval_reference": reference,
+            "dry_run": True,
+        })
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["status"], "dry_run")
+        self.assertEqual(body["preview"]["would_install"], ["hr"])
+        self.assertEqual(body["preview"]["states_before"], {"hr": state_before})
+        self.assertEqual(approval.status, "approved", "dry_run must not consume the approval")
+        hr_module.invalidate_recordset()
+        self.assertEqual(hr_module.state, state_before, "dry_run must not change module state")
+
+    def test_dry_run_still_requires_a_valid_approved_reference(self):
+        self._authed_request(body={"modules": ["hr"]})
+        submit_response = self.controller.module_install()
+        reference = self._body(submit_response)["approval_request"]["approval_reference"]
+
+        self._authed_request(body={
+            "modules": ["hr"],
+            "approved": True,
+            "approval_reference": reference,
+            "dry_run": True,
+        })
+        response = self.controller.module_install()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "approval_reference_not_approved")
+
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestPruneAuditLogsDispatch(_ControllerDispatchTestCase):

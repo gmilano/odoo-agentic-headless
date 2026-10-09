@@ -349,7 +349,12 @@ ALLOWED_OPERATIONS = [
             "reversible, so this stays admin-profile-only and off by default. Pass 'async': true on the "
             "approved execution call to schedule the install as a one-shot ir.cron job instead of running "
             "button_immediate_install() inline in the HTTP request (returns 'install_scheduled'); recommended "
-            "since the install commits the transaction and reloads the Odoo registry."
+            "since the install commits the transaction and reloads the Odoo registry. Pass 'dry_run': true "
+            "on the approved execution call to validate the approval reference and preview exactly which "
+            "modules would be installed (status 'dry_run', no module state change, approval stays "
+            "'approved') without requiring AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL or touching ir.cron -- "
+            "useful for verifying the approval/execution-gating plumbing end-to-end against a real server "
+            "without ever mutating the shared database's installed modules."
         ),
     },
     {
@@ -1385,6 +1390,30 @@ class AgenticHeadlessController(http.Controller):
         approval_request = validate_approval_reference(approval_reference, synthetic_operations)
         if isinstance(approval_request, Response):
             return approval_request
+
+        if optional_bool(payload.get("dry_run")):
+            return json_response({
+                "ok": True,
+                "status": "dry_run",
+                "modules": modules,
+                "gap_modules": gap_modules,
+                "already_installed": already_installed,
+                "preview": {
+                    "would_install": gap_modules,
+                    "states_before": {name: state_by_name[name] for name in gap_modules},
+                },
+                "approval_request": serialize_approval_request(approval_request, include_plan=True),
+                "narrative": (
+                    f"Approval {approval_request.approval_reference} is approved and this request matches "
+                    "it, but dry_run=true was set: module_install validated the approval reference against "
+                    "the submitted operations and reports what it would install, without calling "
+                    "button_immediate_install(), scheduling an ir.cron job, or checking "
+                    "AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL. No module state changed and the approval stays "
+                    "'approved' (not consumed). Resubmit without dry_run to actually execute (requires the "
+                    "server operator to have set AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1), optionally with "
+                    "async=true to schedule it via ir.cron instead of running inline."
+                ),
+            })
 
         if not optional_bool(os.getenv("AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL")):
             return json_response({

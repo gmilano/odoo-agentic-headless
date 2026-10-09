@@ -767,7 +767,10 @@ const TOOLS = [
       "every user and are not cleanly reversible. On the approved execution call, pass async: true to " +
       "schedule the install as a one-shot ir.cron job (returns 'install_scheduled') instead of running " +
       "it inline in the HTTP request — recommended, since button_immediate_install() commits the " +
-      "transaction and reloads the Odoo registry.",
+      "transaction and reloads the Odoo registry. Pass dry_run: true on the approved execution call to " +
+      "validate the approval and preview exactly which modules would be installed (status 'dry_run') " +
+      "without changing any module state, scheduling a cron job, or requiring " +
+      "AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL to be set.",
     inputSchema: {
       type: "object",
       properties: {
@@ -789,6 +792,13 @@ const TOOLS = [
           description:
             "On the approved execution call, schedule the install via ir.cron instead of running it " +
             "synchronously inline. Recommended for production use.",
+        },
+        dry_run: {
+          type: "boolean",
+          description:
+            "On the approved execution call, preview what would be installed instead of actually " +
+            "installing — no module state change, no cron job, no AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL " +
+            "requirement.",
         },
         requested_by: { type: "string" },
         approval_note: { type: "string" },
@@ -1105,6 +1115,7 @@ async function callTool(name, args) {
       if (args.approved !== undefined) body.approved = args.approved;
       if (args.approval_reference !== undefined) body.approval_reference = args.approval_reference;
       if (args.async !== undefined) body.async = args.async;
+      if (args.dry_run !== undefined) body.dry_run = args.dry_run;
       if (args.requested_by !== undefined) body.requested_by = args.requested_by;
       if (args.approval_note !== undefined) body.approval_note = args.approval_note;
       return callOdoo("/agentic/v1/module_install", body);
@@ -1164,7 +1175,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.62.0",
+        version: "19.0.1.63.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
