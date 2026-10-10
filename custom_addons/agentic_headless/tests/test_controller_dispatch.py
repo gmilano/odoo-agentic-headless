@@ -1235,6 +1235,143 @@ class TestAuditLogsDispatch(_ControllerDispatchTestCase):
 
 
 @tagged("agentic_headless", "post_install", "-at_install")
+class TestAuditQueryDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/audit_query` (introduced alongside AH-0177/AH-0180's
+    company-scope work via `resolve_company_scope()` + the dedicated
+    `_audit_query_log_in_company_scope()` best-effort helper). Despite being
+    listed in `COMPANY_SCOPED_READ_ENDPOINTS` and having its own id-extraction
+    helper (`_audit_query_extract_ids`), this endpoint had zero dispatch-level
+    test coverage before AH-0181 — unlike every one of its ten siblings in
+    that list, which each have a dedicated `TestXDispatch` class. Covers the
+    auth guard, the `query` requirement, basic NL parsing end to end through
+    the bound route, and the best-effort company-scope filtering itself
+    (mirroring `TestEntityTimelineDispatch`'s foreign-company fixture, since
+    `_audit_query_log_in_company_scope` reuses the same payload/response
+    id-matching idea as `entity_timeline`).
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def _log_write_event(self, model_name, record_id):
+        return self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/write",
+            "method": "POST",
+            "operation": "write",
+            "model_name": model_name,
+            "status_code": 200,
+            "ok": True,
+            "authenticated": True,
+            "payload_json": json.dumps({"model": model_name, "id": record_id, "values": {"name": "Renamed"}}),
+            "response_json": json.dumps({"ok": True, "result": True}),
+        })
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"query": "failed requests today"})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_query_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "query_required")
+
+    def test_basic_query_parses_and_returns_matching_logs(self):
+        self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/health",
+            "method": "GET",
+            "operation": "health",
+            "status_code": 500,
+            "ok": False,
+        })
+
+        self._authed_request(body={"query": "show me failed requests"})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn(("ok", "=", False), [tuple(clause) for clause in body["domain_applied"]])
+        self.assertIn("status: failed/errored calls only", body["parsed_query"]["filters_applied"])
+        self.assertGreaterEqual(body["count"], 1)
+
+    def test_default_scope_is_active_company_even_with_a_single_company(self):
+        self._authed_request(body={"query": "today"})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        self.assertTrue(body["company_scope"]["scoped"])
+        self.assertEqual(body["company_scope"]["company_id"], self.env.company.id)
+
+        self._authed_request(body={"query": "today", "all_companies": True})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(body["company_scoped"])
+        self.assertFalse(body["company_scope"]["scoped"])
+
+    def test_log_with_no_identifiable_id_passes_through_scoped_query(self):
+        other_company = self.env["res.company"].create({"name": "AH-0181 AuditQuery Foreign Co"})
+        self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/health",
+            "method": "GET",
+            "operation": "health",
+            "status_code": 200,
+            "ok": True,
+        })
+
+        self._authed_request(body={"query": "all logs", "company_id": other_company.id})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        operations = [log["operation"] for log in body["logs"]]
+        self.assertIn("health", operations, "logs with no identifiable record id must fail-open into scope")
+
+    def test_foreign_company_write_log_is_excluded_unless_scoped_to_its_company(self):
+        # Use a wide internal_limit window (audit_query fetches limit * 10,
+        # capped at 500) rather than asserting on a bare `count`, since the
+        # seeded demo DB already carries other "/agentic/v1/write" log rows
+        # unrelated to this fixture — count() alone would be flaky.
+        other_company = self.env["res.company"].create({"name": "AH-0181 AuditQuery Foreign Co 2"})
+        partner = self.env["res.partner"].create({
+            "name": "AH0181 Foreign AuditQuery Customer",
+            "company_id": other_company.id,
+        })
+        foreign_log = self._log_write_event("res.partner", partner.id)
+
+        self._authed_request(body={"query": "all write calls", "limit": 100, "company_id": self.env.company.id})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        returned_ids = [log["id"] for log in body["logs"]]
+        self.assertNotIn(
+            foreign_log.id,
+            returned_ids,
+            "a write against a foreign-company record must not leak into this company's scope",
+        )
+
+        self._authed_request(body={"query": "all write calls", "limit": 100, "company_id": other_company.id})
+        response = self.controller.audit_query()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        returned_ids = [log["id"] for log in body["logs"]]
+        self.assertIn(foreign_log.id, returned_ids)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
 class TestAgentContextDispatch(_ControllerDispatchTestCase):
     """`/agentic/v1/agent_context` (AH-0169), the first of the five
     remaining company-scoped endpoints AH-0168's own follow-up named:
