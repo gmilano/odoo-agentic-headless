@@ -1169,12 +1169,15 @@ class TestBusinessCockpitDispatch(_ControllerDispatchTestCase):
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestAuditLogsDispatch(_ControllerDispatchTestCase):
-    """`/agentic/v1/audit_logs` (AH-0168). Unlike the other endpoints in this
-    sweep, `agentic.request.log` carries no `company_id` (AH-0149 made the
-    deliberate call that exact scoping isn't possible for it — it records
-    API calls, not business records), so there is no cross-company fixture
-    here; this proves auth guard, baseline shape, and the ``endpoint``
-    filter at the bound-route level instead.
+    """`/agentic/v1/audit_logs` (AH-0168). `agentic.request.log` carries no
+    `company_id` of its own (AH-0149 made the deliberate call that exact
+    scoping isn't possible for it — it records API calls, not business
+    records), but AH-0182 extended `audit_query`'s best-effort
+    `_audit_query_log_in_company_scope` scoping (payload/response record-id
+    matching) to this plain listing endpoint too, closing the gap AH-0181's
+    follow-up named. Covers auth guard, baseline shape, the ``endpoint``
+    filter, and the same company-scope fail-open/exclusion behavior proven
+    for `audit_query` in `TestAuditQueryDispatch`.
     """
 
     def setUp(self):
@@ -1232,6 +1235,81 @@ class TestAuditLogsDispatch(_ControllerDispatchTestCase):
         endpoints = [log["endpoint"] for log in body["logs"]]
         self.assertIn("/agentic/v1/AH0168-alpha", endpoints)
         self.assertNotIn("/agentic/v1/AH0168-beta", endpoints)
+
+    def _log_write_event(self, model_name, record_id):
+        return self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/write",
+            "method": "POST",
+            "operation": "write",
+            "model_name": model_name,
+            "status_code": 200,
+            "ok": True,
+            "authenticated": True,
+            "payload_json": json.dumps({"model": model_name, "id": record_id, "values": {"name": "Renamed"}}),
+            "response_json": json.dumps({"ok": True, "result": True}),
+        })
+
+    def test_default_scope_is_active_company_even_with_a_single_company(self):
+        self._authed_request(body={})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        self.assertTrue(body["company_scope"]["scoped"])
+        self.assertEqual(body["company_scope"]["company_id"], self.env.company.id)
+
+        self._authed_request(body={"all_companies": True})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(body["company_scoped"])
+        self.assertFalse(body["company_scope"]["scoped"])
+
+    def test_log_with_no_identifiable_id_passes_through_scoped_query(self):
+        other_company = self.env["res.company"].create({"name": "AH-0182 AuditLogs Foreign Co"})
+        self.env["agentic.request.log"].sudo().create({
+            "endpoint": "/agentic/v1/health",
+            "method": "GET",
+            "operation": "health",
+            "status_code": 200,
+            "ok": True,
+        })
+
+        self._authed_request(body={"company_id": other_company.id})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        operations = [log["operation"] for log in body["logs"]]
+        self.assertIn("health", operations, "logs with no identifiable record id must fail-open into scope")
+
+    def test_foreign_company_write_log_is_excluded_unless_scoped_to_its_company(self):
+        other_company = self.env["res.company"].create({"name": "AH-0182 AuditLogs Foreign Co 2"})
+        partner = self.env["res.partner"].create({
+            "name": "AH0182 Foreign AuditLogs Customer",
+            "company_id": other_company.id,
+        })
+        foreign_log = self._log_write_event("res.partner", partner.id)
+
+        self._authed_request(body={"limit": 100, "company_id": self.env.company.id})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        returned_ids = [log["id"] for log in body["logs"]]
+        self.assertNotIn(
+            foreign_log.id,
+            returned_ids,
+            "a write against a foreign-company record must not leak into this company's scope",
+        )
+
+        self._authed_request(body={"limit": 100, "company_id": other_company.id})
+        response = self.controller.audit_logs()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scoped"])
+        returned_ids = [log["id"] for log in body["logs"]]
+        self.assertIn(foreign_log.id, returned_ids)
 
 
 @tagged("agentic_headless", "post_install", "-at_install")
@@ -1791,9 +1869,10 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         # AH-0177: `multi_company_readiness` used to claim, unconditionally,
         # that no endpoint accepted a company_id filter — false since
         # AH-0139/AH-0140/AH-0158 wired `resolve_company_scope()` into all
-        # eleven comprehension endpoints. Pin the honest list down so a
-        # future endpoint that adopts scoping (or a regression that removes
-        # it) is caught here rather than only in the stale prose.
+        # eleven comprehension endpoints (AH-0182 added a twelfth: `audit_logs`).
+        # Pin the honest list down so a future endpoint that adopts scoping
+        # (or a regression that removes it) is caught here rather than only
+        # in the stale prose.
         self._authed_request(body={})
         response = self.controller.multi_company_readiness()
         body = self._body(response)
@@ -1801,7 +1880,8 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertIn("nl_search", body["read_endpoints_company_scoped"])
         self.assertIn("entity_summary", body["read_endpoints_company_scoped"])
         self.assertIn("business_snapshot", body["read_endpoints_company_scoped"])
-        self.assertEqual(len(body["read_endpoints_company_scoped"]), 11)
+        self.assertIn("audit_logs", body["read_endpoints_company_scoped"])
+        self.assertEqual(len(body["read_endpoints_company_scoped"]), 12)
 
     def test_single_company_gaps_do_not_claim_endpoints_are_unscoped(self):
         # With only one company, `gaps` should be empty — and even when a

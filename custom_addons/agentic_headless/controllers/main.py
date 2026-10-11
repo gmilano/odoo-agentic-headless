@@ -2057,6 +2057,14 @@ class AgenticHeadlessController(http.Controller):
         cors="*",
     )
     def audit_logs(self, **_kwargs):
+        """Plain (non-NL) audit log listing.
+
+        POST body accepts the same ``company_id`` / ``all_companies`` best-effort
+        company scoping as ``audit_query`` (AH-0181's follow-up): ``agentic.request.log``
+        entries are not themselves tied to a company, so scoping is inferred per
+        referenced record via the shared ``_audit_query_log_in_company_scope`` helper.
+        Fail-open — see ``company_scope.note`` in the response.
+        """
         auth_error = require_api_key()
         if auth_error:
             return auth_error
@@ -2072,7 +2080,28 @@ class AgenticHeadlessController(http.Controller):
             include_payloads = False
         domain = audit_log_domain(payload)
         log_model = request.env["agentic.request.log"].sudo()
-        logs = log_model.search(domain, order="create_date desc, id desc", limit=limit, offset=offset)
+        total_matching = log_model.search_count(domain)
+
+        company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
+        company_domain_clause = company_scope["domain_clause"]
+
+        if company_domain_clause is None:
+            logs = log_model.search(domain, order="create_date desc, id desc", limit=limit, offset=offset)
+            company_scoped = False
+        else:
+            # Mirrors audit_query's approach: request logs carry no direct
+            # company_id, so fetch a wider window and filter/paginate client-side.
+            internal_limit = min(1000, max((offset + limit) * 10, 500))
+            candidates = log_model.search(domain, order="create_date desc, id desc", limit=internal_limit)
+            company_field_cache = {}
+            filtered = [
+                log for log in candidates
+                if _audit_query_log_in_company_scope(log, company_domain_clause, company_field_cache)
+            ]
+            logs = filtered[offset:offset + limit]
+            company_scoped = True
 
         return json_response({
             "ok": True,
@@ -2080,8 +2109,16 @@ class AgenticHeadlessController(http.Controller):
             "filters": audit_log_filter_summary(payload, domain, limit, offset, include_payloads),
             "retention_policy": audit_log_retention_policy(log_model),
             "count": len(logs),
-            "total_matching": log_model.search_count(domain),
+            "total_matching": total_matching,
             "logs": [serialize_audit_log(log, include_payloads) for log in logs],
+            "company_scope": dict(company_scope["report"], **{
+                "note": (
+                    "Best-effort: only entries whose payload/response references a record id "
+                    "on a company_id-carrying model are checked; entries with no identifiable "
+                    "record id (or on models without company_id) always pass through."
+                ),
+            }),
+            "company_scoped": company_scoped,
         })
 
     @http.route(
@@ -4874,6 +4911,7 @@ COMPANY_SCOPED_READ_ENDPOINTS = [
     "business_snapshot",
     "business_events",
     "business_cockpit",
+    "audit_logs",
     "audit_query",
     "agent_context",
     "agent_digest",
