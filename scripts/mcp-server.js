@@ -361,6 +361,15 @@ const TOOLS = [
           description:
             "Comma-separated domain filter: crm, sales, inventory, accounting, projects. Defaults to all domains.",
         },
+        company_id: {
+          type: "integer",
+          description:
+            "Scope events to this company id instead of the caller's active company. Mutually exclusive with all_companies.",
+        },
+        all_companies: {
+          type: "boolean",
+          description: "Return events across every company instead of scoping to one.",
+        },
       },
     },
   },
@@ -948,10 +957,12 @@ async function callOdooGet(path) {
 
 // Fetch the SSE stream endpoint (single-poll, no sleep) and parse events from it.
 // Returns { ok, events, next_since, connected_at, raw_event_count }.
-async function callOdooEventsStream(since, domains) {
+async function callOdooEventsStream(since, domains, companyId, allCompanies) {
   const params = new URLSearchParams({ max_polls: "1" });
   if (since) params.set("since", since);
   if (domains) params.set("domains", domains);
+  if (companyId !== undefined && companyId !== null) params.set("company_id", String(companyId));
+  if (allCompanies !== undefined && allCompanies !== null) params.set("all_companies", String(allCompanies));
   const url = `${ODOO_BASE_URL}/agentic/v1/events/stream?${params}`;
   let text;
   try {
@@ -973,6 +984,7 @@ async function callOdooEventsStream(since, domains) {
   let nextSince = null;
   let connectedAt = null;
   let lastEventId = null;
+  let companyScope = null;
 
   const blocks = text.split(/\n\n/);
   for (const block of blocks) {
@@ -991,6 +1003,7 @@ async function callOdooEventsStream(since, domains) {
       if (idStr) lastEventId = idStr;
       if (eventType === "connected") {
         connectedAt = payload.since;
+        companyScope = payload.company_scope || null;
       } else if (eventType === "business_event") {
         events.push(payload);
       } else if (eventType === "stream_end") {
@@ -1009,6 +1022,7 @@ async function callOdooEventsStream(since, domains) {
     next_since: nextSince,
     event_count: events.length,
     events,
+    company_scope: companyScope,
   };
 }
 
@@ -1062,7 +1076,7 @@ async function callTool(name, args) {
       return callOdoo("/agentic/v1/audit_query", args);
 
     case "odoo_events_poll":
-      return callOdooEventsStream(args.since, args.domains);
+      return callOdooEventsStream(args.since, args.domains, args.company_id, args.all_companies);
 
     case "odoo_agent_context": {
       const contextBody = {};
@@ -1185,7 +1199,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.64.0",
+        version: "19.0.1.65.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

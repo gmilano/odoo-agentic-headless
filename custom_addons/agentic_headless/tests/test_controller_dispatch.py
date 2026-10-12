@@ -1022,6 +1022,81 @@ class TestBusinessEventsDispatch(_ControllerDispatchTestCase):
 
 
 @tagged("agentic_headless", "post_install", "-at_install")
+class TestEventsStreamDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/events/stream` (AH-0183) -- `business_events`'s SSE
+    sibling over the same `BUSINESS_EVENT_MODEL_CATALOG`, which never grew
+    the `company_id`/`all_companies`/`company_cursor` scoping AH-0140/AH-0179
+    gave the batch endpoint. Every poll aggregated events across every
+    company until now. `events_stream` is `type="http"` with query-string
+    kwargs rather than a JSON body, so `_authed_request` here only sets
+    auth headers; scope params are passed as direct keyword arguments the
+    way Odoo's dispatcher would supply them from the query string. Uses
+    `max_polls=1` throughout so the generator completes without the
+    `poll_interval` sleep (only `poll_num > 0` sleeps).
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body={}, headers=merged_headers)
+
+    def _stream_text(self, response):
+        self.assertIsInstance(response, Response)
+        return response.get_data(as_text=True)
+
+    def test_missing_auth_returns_401_json_not_sse(self):
+        self._set_request(body={})
+        response = self.controller.events_stream(max_polls=1)
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_invalid_company_id_returns_error_before_streaming(self):
+        self._authed_request()
+        response = self.controller.events_stream(max_polls=1, company_id="not-a-number")
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_company_id")
+
+    def test_foreign_company_crm_lead_hidden_by_default_visible_with_all_companies(self):
+        other_company = self.env["res.company"].create({"name": "AH-0183 Stream Foreign Co"})
+        self.env["crm.lead"].create({
+            "name": "AH0183 Foreign Stream Lead",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request()
+        response = self.controller.events_stream(max_polls=1)
+        text = self._stream_text(response)
+        self.assertNotIn(
+            "AH0183 Foreign Stream Lead",
+            text,
+            "foreign-company record must not leak into the default-scope event stream",
+        )
+
+        self._authed_request()
+        response = self.controller.events_stream(max_polls=1, all_companies="true")
+        text = self._stream_text(response)
+        self.assertIn("AH0183 Foreign Stream Lead", text)
+
+    def test_connected_event_reports_company_scope(self):
+        self._authed_request()
+        response = self.controller.events_stream(max_polls=1)
+        text = self._stream_text(response)
+        self.assertIn("event: connected", text)
+        connected_line = next(
+            line for line in text.split("\n") if line.startswith("data: ") and '"company_scope"' in line
+        )
+        payload = json.loads(connected_line[len("data: "):])
+        self.assertTrue(payload["company_scope"]["scoped"])
+        self.assertEqual(payload["company_scope"]["company_id"], self.env.company.id)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
 class TestBatchEntitySummaryDispatch(_ControllerDispatchTestCase):
     """`/agentic/v1/batch_entity_summary` (AH-0167), the last of the three
     comprehension endpoints AH-0166 flagged as company-scoped but only
@@ -1881,7 +1956,7 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertIn("entity_summary", body["read_endpoints_company_scoped"])
         self.assertIn("business_snapshot", body["read_endpoints_company_scoped"])
         self.assertIn("audit_logs", body["read_endpoints_company_scoped"])
-        self.assertEqual(len(body["read_endpoints_company_scoped"]), 12)
+        self.assertEqual(len(body["read_endpoints_company_scoped"]), 13)
 
     def test_single_company_gaps_do_not_claim_endpoints_are_unscoped(self):
         # With only one company, `gaps` should be empty — and even when a

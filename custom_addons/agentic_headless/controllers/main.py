@@ -2216,10 +2216,39 @@ class AgenticHeadlessController(http.Controller):
         csrf=False,
         cors="*",
     )
-    def events_stream(self, since=None, domains=None, poll_interval=None, max_polls=None, **_kwargs):
+    def events_stream(
+        self,
+        since=None,
+        domains=None,
+        poll_interval=None,
+        max_polls=None,
+        company_id=None,
+        all_companies=None,
+        company_cursor=None,
+        **_kwargs,
+    ):
         auth_error = require_api_key()
         if auth_error:
             return auth_error
+
+        # AH-0183: business_events (the batch comprehension endpoint over the
+        # same BUSINESS_EVENT_MODEL_CATALOG) has accepted company_id/
+        # all_companies/company_cursor since AH-0140/AH-0179. This streaming
+        # sibling never did -- every poll aggregated events across every
+        # company. Query-string params arrive as plain strings here (this is
+        # a GET type="http" route, not JSON-body read_json()), so
+        # all_companies has to be coerced with optional_bool rather than
+        # trusted as already-boolean the way resolve_company_scope expects
+        # when called from a JSON POST body.
+        scope_payload = {
+            "company_id": company_id,
+            "all_companies": optional_bool(all_companies),
+            "company_cursor": company_cursor,
+        }
+        company_scope = resolve_company_scope(scope_payload)
+        if company_scope["error"]:
+            return company_scope["error"]
+        company_domain_clause = company_scope["domain_clause"]
 
         # Parse and clamp parameters
         try:
@@ -2256,7 +2285,7 @@ class AgenticHeadlessController(http.Controller):
 
             connect_ts = odoo_fields.Datetime.to_string(odoo_fields.Datetime.now())
             yield "event: connected\n"
-            yield f"data: {json.dumps({'ok': True, 'since': odoo_fields.Datetime.to_string(last_seen), 'poll_interval': poll_secs, 'max_polls': n_polls, 'as_of': connect_ts})}\n\n"
+            yield f"data: {json.dumps({'ok': True, 'since': odoo_fields.Datetime.to_string(last_seen), 'poll_interval': poll_secs, 'max_polls': n_polls, 'as_of': connect_ts, 'company_scope': company_scope['report']})}\n\n"
 
             for poll_num in range(n_polls):
                 if poll_num > 0:
@@ -2268,7 +2297,9 @@ class AgenticHeadlessController(http.Controller):
 
                 try:
                     for model, domain, fields in catalog:
-                        result = normalized_model_events(model, domain, fields, poll_since, 50)
+                        result = normalized_model_events(
+                            model, domain, fields, poll_since, 50, company_domain_clause
+                        )
                         for evt in result.get("events", []):
                             events_found.append(evt)
                 except Exception as exc:
@@ -4920,6 +4951,7 @@ COMPANY_SCOPED_READ_ENDPOINTS = [
     "batch_entity_summary",
     "context_primer",
     "entity_timeline",
+    "events_stream",
 ]
 """Endpoints that call `resolve_company_scope(payload)` and so accept an
 explicit `company_id` (or `all_companies: true`) to control which company's
