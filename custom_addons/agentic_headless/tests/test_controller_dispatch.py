@@ -2261,3 +2261,173 @@ class TestApprovalRequestsDispatch(_ControllerDispatchTestCase):
         body = self._body(self.controller.approval_requests())
         refs = [item["approval_reference"] for item in body["approval_requests"]]
         self.assertLess(refs.index(high_ref), refs.index(low_ref))
+
+
+class TestWatchlistDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/watchlist` (AH-0126) had zero dispatch-level coverage —
+
+    unlike every endpoint touched by the AH-0157-AH-0183 dispatch-coverage
+    sweep, `watchlist` was never on the `COMPANY_SCOPED_READ_ENDPOINTS` list
+    (it watches an arbitrary caller-chosen model+id, not a fixed ERP domain),
+    so it was skipped by that sweep entirely. It is a stateful,
+    model-backed endpoint (`agentic.watchlist`) reachable from the MCP
+    server's 21st tool (`odoo_watchlist`) and used by agent loops to avoid
+    polling `entity_summary` repeatedly, so its four actions
+    (subscribe/unsubscribe/list/check) are worth the same auth-guard +
+    happy-path + edge-case treatment every other route has.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"action": "list"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_action_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_action")
+
+    def test_invalid_action_returns_400(self):
+        self._authed_request(body={"action": "spy"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_action")
+
+    def test_subscribe_missing_model_returns_400(self):
+        self._authed_request(body={"action": "subscribe", "id": 1})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "model_required")
+
+    def test_subscribe_missing_id_returns_400(self):
+        self._authed_request(body={"action": "subscribe", "model": "res.partner"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "id_required")
+
+    def test_subscribe_resolves_entity_alias_and_returns_watch_id(self):
+        partner = self.env["res.partner"].create({"name": "AH-0184 Watchlist Customer"})
+        self._authed_request(body={
+            "action": "subscribe",
+            "model": "customer",  # alias -> res.partner
+            "id": partner.id,
+            "label": "Watch my customer",
+        })
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["watched_model"], "res.partner")
+        self.assertEqual(body["watched_id"], partner.id)
+        self.assertEqual(body["label"], "Watch my customer")
+        self.assertIsInstance(body["watch_id"], int)
+
+    def test_unsubscribe_missing_watch_id_returns_400(self):
+        self._authed_request(body={"action": "unsubscribe"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "watch_id_required")
+
+    def test_unsubscribe_unknown_watch_id_returns_404(self):
+        self._authed_request(body={"action": "unsubscribe", "watch_id": 999999})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_unsubscribe_marks_watch_expired_and_hides_it_from_list(self):
+        partner = self.env["res.partner"].create({"name": "AH-0184 Unsubscribe Customer"})
+        self._authed_request(body={"action": "subscribe", "model": "res.partner", "id": partner.id})
+        watch_id = self._body(self.controller.watchlist())["watch_id"]
+
+        self._authed_request(body={"action": "unsubscribe", "watch_id": watch_id})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["watch_id"], watch_id)
+
+        self._authed_request(body={"action": "list"})
+        body = self._body(self.controller.watchlist())
+        self.assertNotIn(watch_id, [w["watch_id"] for w in body["watches"]])
+
+    def test_list_returns_only_active_watches(self):
+        partner = self.env["res.partner"].create({"name": "AH-0184 List Customer"})
+        self._authed_request(body={"action": "subscribe", "model": "res.partner", "id": partner.id})
+        watch_id = self._body(self.controller.watchlist())["watch_id"]
+
+        self._authed_request(body={"action": "list"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        ids = [w["watch_id"] for w in body["watches"]]
+        self.assertIn(watch_id, ids)
+
+    def test_check_reports_unchanged_when_record_untouched_since_subscribe(self):
+        partner = self.env["res.partner"].create({"name": "AH-0184 Check Customer"})
+        self._authed_request(body={"action": "subscribe", "model": "res.partner", "id": partner.id})
+        self._body(self.controller.watchlist())
+
+        self._authed_request(body={"action": "check"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["hit_count"], 0)
+        self.assertEqual(body["unchanged_count"], 1)
+        self.assertEqual(body["error_count"], 0)
+
+    def test_check_reports_hit_when_watched_record_written_after_subscribe(self):
+        partner = self.env["res.partner"].create({"name": "AH-0184 Hit Customer"})
+        self._authed_request(body={"action": "subscribe", "model": "res.partner", "id": partner.id})
+        watch_id = self._body(self.controller.watchlist())["watch_id"]
+
+        # Force last_checked_at into the past so the record's write_date
+        # (set by this very create, then bumped by the write below) counts
+        # as "newer than cutoff" without relying on a real sleep.
+        self.env["agentic.watchlist"].sudo().browse(watch_id).write({
+            "last_checked_at": odoo_fields.Datetime.now() - timedelta(minutes=5),
+        })
+        partner.write({"name": "AH-0184 Hit Customer (renamed)"})
+
+        self._authed_request(body={"action": "check"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["hit_count"], 1)
+        self.assertEqual(body["hits"][0]["watch_id"], watch_id)
+        self.assertEqual(body["hits"][0]["record"]["display_name"], "AH-0184 Hit Customer (renamed)")
+
+    def test_check_reports_error_for_watch_on_nonexistent_model(self):
+        self.env["agentic.watchlist"].sudo().create({
+            "name": "Watch bogus model",
+            "watched_model": "not.a.real.model",
+            "watched_id": 1,
+            "state": "active",
+        })
+
+        self._authed_request(body={"action": "check"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["hit_count"], 0)
+        self.assertEqual(body["error_count"], 1)
+        self.assertEqual(body["errors"][0]["error"], "model 'not.a.real.model' not available")
