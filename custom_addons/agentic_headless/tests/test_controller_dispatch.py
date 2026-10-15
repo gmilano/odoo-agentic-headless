@@ -2431,3 +2431,124 @@ class TestWatchlistDispatch(_ControllerDispatchTestCase):
         self.assertEqual(body["hit_count"], 0)
         self.assertEqual(body["error_count"], 1)
         self.assertEqual(body["errors"][0]["error"], "model 'not.a.real.model' not available")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestDiffSummaryDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/diff_summary` (AH-0012's sibling, reads `business_snapshot`
+    history off `agentic.request.log`) had zero dispatch-level coverage — one
+    of the five endpoints AH-0184's daily note named (`diff_summary`,
+    `saas_onboarding`, `action_plan`, `plan_and_submit`, `call`) as still
+    untested at that level. Unlike `watchlist`, it has no dedicated model of
+    its own: it reads prior successful `business_snapshot` responses back out
+    of `agentic.request.log.response_json`, so these tests seed that log
+    table directly with fixture business_snapshot payloads rather than going
+    through the real `business_snapshot()` handler.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        # list_successful_business_snapshot_logs() reads real history off
+        # agentic.request.log with no per-test isolation of its own (there is
+        # no caller-supplied marker to filter on, unlike audit_logs/
+        # audit_query's endpoint filter), and this dev database carries real
+        # business_snapshot logs from the daily loop's own HTTP smoke tests.
+        # Clear them here so each test's snapshot history is exactly the
+        # fixtures it seeds, same as every other test in this class expects.
+        self.env["agentic.request.log"].sudo().search([
+            ("endpoint", "=", "/agentic/v1/business_snapshot"),
+        ]).unlink()
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def _seed_snapshot_log(self, erp_surface, module_names):
+        return self.env["agentic.request.log"].sudo().create({
+            "name": "Agentic API request",
+            "endpoint": "/agentic/v1/business_snapshot",
+            "method": "POST",
+            "status_code": 200,
+            "ok": True,
+            "authenticated": True,
+            "response_json": json.dumps({
+                "erp_surface": erp_surface,
+                "installed_modules": {"names": module_names},
+            }),
+        })
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_no_snapshot_history_returns_404(self):
+        self._authed_request(body={})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "no_snapshot_history")
+
+    def test_only_one_snapshot_returns_409(self):
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 3, "available": True}],
+            ["crm"],
+        )
+        self._authed_request(body={})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(body["error"]["code"], "insufficient_snapshot_history")
+
+    def test_default_diffs_two_most_recent_snapshots(self):
+        from_log = self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 3, "available": True}],
+            ["crm"],
+        )
+        to_log = self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 5, "available": True}],
+            ["crm", "sale_management"],
+        )
+        self._authed_request(body={})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["compared"]["from"]["request_log_id"], from_log.id)
+        self.assertEqual(body["compared"]["to"]["request_log_id"], to_log.id)
+        self.assertEqual(body["net_count_delta"], 2)
+        self.assertEqual(body["changed_domain_count"], 1)
+        self.assertEqual(body["domain_changes"][0]["delta"], 2)
+        self.assertEqual(body["module_changes"]["added"], ["sale_management"])
+        self.assertEqual(body["module_changes"]["removed"], [])
+
+    def test_unknown_to_id_returns_404(self):
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}], [])
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}], [])
+        self._authed_request(body={"to_id": 999999})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "to_id_not_found")
+
+    def test_unknown_from_id_returns_404(self):
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}], [])
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}], [])
+        self._authed_request(body={"from_id": 999999})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "from_id_not_found")
+
+    def test_identical_from_and_to_id_returns_400(self):
+        log = self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}], [])
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}], [])
+        self._authed_request(body={"from_id": log.id, "to_id": log.id})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "identical_snapshots")
