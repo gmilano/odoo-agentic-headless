@@ -2552,3 +2552,89 @@ class TestDiffSummaryDispatch(_ControllerDispatchTestCase):
         body = self._body(response)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(body["error"]["code"], "identical_snapshots")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestActionPlanDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/action_plan` (AH-0186), the second of the five endpoints
+    AH-0184/AH-0185's follow-up named as still untested at the dispatch
+    level (`diff_summary` closed by AH-0185; `saas_onboarding`,
+    `plan_and_submit`, `call` remain open). `action_plan` is pure and
+    read-only -- it never creates/writes/calls anything -- so these tests
+    drive the real bound route directly with no fixture seeding beyond the
+    `goal` string, picking a template via `select_action_plan_template()`'s
+    keyword scoring. The `manufacture`/`mrp` goal deliberately exercises the
+    `unavailable_models`/`module_gap_check`/`status: blocked` branch, since
+    `mrp.production` is confirmed uninstalled in this dev database (AH-0130/
+    AH-0131/AH-0134/AH-0164 all rely on `mrp` staying absent for their own
+    HTTP coverage).
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"goal": "create a crm lead for Acme"})
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_goal_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_goal")
+
+    def test_matching_goal_returns_draft_plan(self):
+        self._authed_request(body={"goal": "create a new crm opportunity for Acme Corp"})
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["executes"])
+        plan = body["plan"]
+        self.assertEqual(plan["intent"], "create_crm_lead")
+        self.assertEqual(plan["status"], "draft")
+        self.assertEqual(plan["unavailable_models"], [])
+        self.assertIsNone(plan["module_gap_check"])
+        self.assertTrue(plan["operations"])
+
+    def test_unmatched_goal_falls_back_to_generic_template(self):
+        self._authed_request(body={"goal": "zzz nonsense goal matching no keyword"})
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["plan"]["intent"], "generic_review_then_plan")
+        self.assertEqual(body["plan"]["status"], "draft")
+
+    def test_goal_requiring_unavailable_model_returns_blocked_status(self):
+        self._authed_request(body={"goal": "plan a manufacturing production order for 10 units"})
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        plan = body["plan"]
+        self.assertEqual(plan["intent"], "plan_manufacturing_order")
+        self.assertEqual(plan["status"], "blocked")
+        self.assertIn("mrp.production", plan["unavailable_models"])
+        self.assertIsNotNone(plan["module_gap_check"])
+
+    def test_candidate_values_are_echoed_back_unmodified(self):
+        self._authed_request(body={
+            "goal": "create a crm lead for Acme",
+            "candidate_values": {"<opportunity summary>": "Acme renewal"},
+        })
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            body["plan"]["candidate_values"],
+            {"<opportunity summary>": "Acme renewal"},
+        )
