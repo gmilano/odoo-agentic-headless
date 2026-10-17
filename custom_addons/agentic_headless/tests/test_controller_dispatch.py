@@ -2638,3 +2638,99 @@ class TestActionPlanDispatch(_ControllerDispatchTestCase):
             body["plan"]["candidate_values"],
             {"<opportunity summary>": "Acme renewal"},
         )
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestSaasOnboardingDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/saas_onboarding` (AH-0186's follow-up names it as the
+    next of the three remaining untested endpoints after `action_plan`;
+    `plan_and_submit` and `call` still remain open). Read-only and
+    side-effect free like `action_plan` and `diff_summary`, so these drive
+    the real bound route directly. `purchase` and `mrp` are confirmed
+    uninstalled in this dev database (AH-0130/AH-0131/AH-0134/AH-0164), so
+    manufacturing/procurement intents are used as a stable anchor for the
+    gap/install_order/depends_on branches regardless of which other demo
+    modules happen to be installed.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"intent": "I want to sell products online"})
+        response = self.controller.saas_onboarding()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_intent_and_goals_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.saas_onboarding()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_intent")
+
+    def test_unmatched_intent_returns_empty_recommendation(self):
+        self._authed_request(body={"intent": "zzz nonsense intent matching no keyword"})
+        response = self.controller.saas_onboarding()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["unmatched"])
+        self.assertEqual(body["recommended_modules"], [])
+        self.assertEqual(body["gaps"], [])
+        self.assertEqual(body["install_order"], [])
+
+    def test_manufacturing_intent_reports_mrp_gap_with_dependencies(self):
+        self._authed_request(body={
+            "intent": "we need to manufacture goods using a bill of materials and run production work orders",
+        })
+        response = self.controller.saas_onboarding()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["unmatched"])
+        gap_modules = [item["module"] for item in body["gaps"]]
+        self.assertIn("mrp", gap_modules)
+        mrp_gap = next(item for item in body["gaps"] if item["module"] == "mrp")
+        self.assertIn("bill of materials", mrp_gap["matched_keywords"])
+        self.assertIn("mrp", body["install_order"])
+        # mrp depends on stock+purchase; only deps that are themselves gaps
+        # should appear, and mrp must come after its gap dependencies.
+        if "purchase" in body["install_order"]:
+            self.assertLess(
+                body["install_order"].index("purchase"), body["install_order"].index("mrp")
+            )
+            self.assertIn("purchase", mrp_gap["depends_on"])
+
+    def test_goals_list_is_combined_with_intent_text(self):
+        self._authed_request(body={
+            "intent": "",
+            "goals": ["buy from vendor", "procurement of raw materials"],
+        })
+        response = self.controller.saas_onboarding()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        gap_modules = [item["module"] for item in body["gaps"]]
+        self.assertIn("purchase", gap_modules)
+        self.assertEqual(body["intent"], "buy from vendor procurement of raw materials")
+
+    def test_already_installed_and_gaps_partition_recommended_modules(self):
+        self._authed_request(body={
+            "intent": "manufacture products with a bill of materials",
+        })
+        response = self.controller.saas_onboarding()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        recommended_modules = {item["module"] for item in body["recommended_modules"]}
+        already_installed_modules = {item["module"] for item in body["already_installed"]}
+        gap_modules = {item["module"] for item in body["gaps"]}
+        self.assertEqual(recommended_modules, already_installed_modules | gap_modules)
+        self.assertEqual(already_installed_modules & gap_modules, set())
