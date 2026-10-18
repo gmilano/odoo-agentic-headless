@@ -2734,3 +2734,125 @@ class TestSaasOnboardingDispatch(_ControllerDispatchTestCase):
         gap_modules = {item["module"] for item in body["gaps"]}
         self.assertEqual(recommended_modules, already_installed_modules | gap_modules)
         self.assertEqual(already_installed_modules & gap_modules, set())
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestCallDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/call` (AH-0187's follow-up names it, alongside
+    `plan_and_submit`, as the last of the five dispatch-coverage endpoints
+    still untested after `diff_summary`/`action_plan`/`saas_onboarding`).
+
+    Unlike those three, `call` is not read-only -- it invokes arbitrary
+    public model methods -- so these tests rely on TransactionCase's
+    per-test rollback rather than side-effect-free assertions. They also
+    cover the AH-0153/AH-0155 id-list binding convention: when the first
+    positional arg is a non-empty list of ints, `call` treats it as the
+    record ids to `.browse()` and bind as `self` before invoking, dropping
+    it from the positional args forwarded to the method; otherwise the
+    method is invoked on an unbound (empty) recordset exactly as the
+    caller's args specify.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        self.partner = self.env["res.partner"].create({"name": "AH-call Target"})
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"model": "res.partner", "method": "read"})
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_method_returns_400(self):
+        self._authed_request(body={"model": "res.partner"})
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_method")
+
+    def test_private_method_is_blocked(self):
+        self._authed_request(body={"model": "res.partner", "method": "_compute_display_name"})
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "private_method")
+
+    def test_non_list_args_returns_400(self):
+        self._authed_request(body={"model": "res.partner", "method": "read", "args": "not-a-list"})
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_call")
+
+    def test_non_dict_kwargs_returns_400(self):
+        self._authed_request(body={
+            "model": "res.partner",
+            "method": "read",
+            "args": [[self.partner.id]],
+            "kwargs": "not-a-dict",
+        })
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_call")
+
+    def test_id_list_convention_binds_recordset_and_drops_ids_from_args(self):
+        self._authed_request(body={
+            "model": "res.partner",
+            "method": "read",
+            "args": [[self.partner.id], ["name"]],
+        })
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["result"]), 1)
+        self.assertEqual(body["result"][0]["name"], "AH-call Target")
+
+    def test_non_id_list_args_call_unbound_recordset(self):
+        self._authed_request(body={
+            "model": "res.partner",
+            "method": "search_count",
+            "args": [[("id", "=", self.partner.id)]],
+        })
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["result"], 1)
+
+    def test_cross_company_call_blocked_without_all_companies_flag(self):
+        other_company = self.env["res.company"].create({"name": "AH-call Other Co"})
+        self.partner.write({"company_id": other_company.id})
+        self._authed_request(body={
+            "model": "res.partner",
+            "method": "write",
+            "args": [[self.partner.id], {"name": "should-not-apply"}],
+        })
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "cross_company_write_blocked")
+        self.assertEqual(self.partner.name, "AH-call Target")
+
+    def test_cross_company_call_succeeds_with_all_companies_flag(self):
+        other_company = self.env["res.company"].create({"name": "AH-call Other Co 2"})
+        self.partner.write({"company_id": other_company.id})
+        self._authed_request(body={
+            "model": "res.partner",
+            "method": "write",
+            "args": [[self.partner.id], {"name": "renamed-via-call"}],
+            "all_companies": True,
+        })
+        response = self.controller.call()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(self.partner.name, "renamed-via-call")
