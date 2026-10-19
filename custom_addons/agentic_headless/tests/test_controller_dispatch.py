@@ -2856,3 +2856,104 @@ class TestCallDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(self.partner.name, "renamed-via-call")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestPlanAndSubmitDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/plan_and_submit` -- AH-0187/AH-0188's follow-up notes name
+    this as the last of the five dispatch-coverage endpoints
+    (`diff_summary`/`action_plan`/`saas_onboarding`/`call` already closed)
+    still untested at the route level.
+
+    Unlike those four, `plan_and_submit` chains `action_plan` selection,
+    placeholder resolution, `module_gap_check`, and (on success) a real
+    `agentic.approval.request` create -- so it has four distinct outcome
+    branches (`blocked`, `needs_input`, `not_approval_eligible`,
+    `submitted_for_approval`) worth covering individually, on top of the
+    usual auth/validation guards.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"goal": "create a crm opportunity"})
+        response = self.controller.plan_and_submit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_goal_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.plan_and_submit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_goal")
+
+    def test_blocked_status_when_required_model_unavailable(self):
+        # `mrp` stays uninstalled in this seeded DB (AH-0130/AH-0131/AH-0134
+        # rely on it) so `plan_manufacturing_order`'s `mrp.production`
+        # requirement is always unmet here, exercising the `blocked` branch.
+        self._authed_request(body={"goal": "Plan a new manufacturing production order"})
+        response = self.controller.plan_and_submit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status"], "blocked")
+        self.assertEqual(body["plan"]["unavailable_models"], ["mrp.production"])
+        self.assertIsNotNone(body["plan"]["module_gap_check"])
+        self.assertIsNotNone(body["suggested_approval_note"])
+
+    def test_needs_input_status_when_placeholders_unresolved(self):
+        self._authed_request(body={"goal": "Create a new crm opportunity for a prospect"})
+        response = self.controller.plan_and_submit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status"], "needs_input")
+        self.assertIn("<customer name>", body["unresolved_placeholders"])
+        self.assertIn("<opportunity summary>", body["unresolved_placeholders"])
+
+    def test_not_approval_eligible_for_comprehension_only_plan(self):
+        self._authed_request(body={
+            "goal": "Summarize what changed recently in the business status snapshot",
+        })
+        response = self.controller.plan_and_submit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status"], "not_approval_eligible")
+        self.assertEqual(body["plan"]["unavailable_models"], [])
+
+    def test_submitted_for_approval_creates_durable_approval_request(self):
+        self._authed_request(body={
+            "goal": "Create a new crm opportunity for a prospect",
+            "candidate_values": {
+                "<customer name>": "Acme Corp",
+                "<opportunity summary>": "Big expansion deal",
+                "<res.partner id, optional>": "",
+                "<amount, optional>": "",
+                "<0-100, optional>": "",
+            },
+        })
+        response = self.controller.plan_and_submit()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status"], "submitted_for_approval")
+        approval_reference = body["approval_request"]["approval_reference"]
+        self.assertTrue(approval_reference.startswith("AHR-"))
+        record = self.env["agentic.approval.request"].sudo().search(
+            [("approval_reference", "=", approval_reference)]
+        )
+        self.assertEqual(len(record), 1)
+        self.assertEqual(record.risk, "medium")
+        self.assertEqual(
+            body["execution_contract"]["approval_reference"], approval_reference
+        )
