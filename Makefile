@@ -1,4 +1,4 @@
-.PHONY: help up down ps logs syntax sync-check test smoke install-hooks
+.PHONY: help up down ps logs syntax sync-check test test-mcp smoke install-hooks
 
 help:
 	@echo "Targets:"
@@ -9,6 +9,7 @@ help:
 	@echo "  make syntax        - py_compile the agentic_headless addon"
 	@echo "  make sync-check    - verify ALLOWED_OPERATIONS and MCP tool list are in sync"
 	@echo "  make test          - run native Odoo test suite (agentic_headless tag) in the running container"
+	@echo "  make test-mcp      - run black-box stdio dispatch tests against scripts/mcp-server.js"
 	@echo "  make smoke         - curl the health endpoint"
 	@echo "  make install-hooks - install the git pre-commit hook (syntax + sync-check)"
 
@@ -32,6 +33,9 @@ sync-check:
 
 test: syntax sync-check
 	scripts/run-tests
+
+test-mcp:
+	node scripts/test-mcp-server.mjs
 
 smoke:
 	curl -sf http://localhost:8069/agentic/v1/health && echo
