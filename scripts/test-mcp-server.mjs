@@ -210,7 +210,97 @@ async function main() {
       JSON.stringify(allBody)
     );
 
-    // 7. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
+    // 7. odoo_agent_context argument-shaping: company_id is only forwarded
+    // when defined (`if (args.company_id !== undefined) body.company_id = ...`).
+    // An explicit, invalid company_id must reach Odoo's own validation
+    // (resolve_company_scope's invalid_company_id, 400) -- proving the field
+    // is actually threaded through, not silently dropped.
+    const agentContextBad = await client.request("tools/call", {
+      name: "odoo_agent_context",
+      arguments: { company_id: -1 },
+    });
+    const agentContextBadBody = parseToolCallText(agentContextBad);
+    ok(
+      "odoo_agent_context forwards company_id -> invalid_company_id",
+      agentContextBadBody?.ok === false && agentContextBadBody?.error?.code === "invalid_company_id",
+      JSON.stringify(agentContextBadBody)
+    );
+
+    // 8. odoo_context_primer argument-shaping: same company_id threading,
+    // through a different conditional body builder.
+    const contextPrimerBad = await client.request("tools/call", {
+      name: "odoo_context_primer",
+      arguments: { company_id: -1 },
+    });
+    const contextPrimerBadBody = parseToolCallText(contextPrimerBad);
+    ok(
+      "odoo_context_primer forwards company_id -> invalid_company_id",
+      contextPrimerBadBody?.ok === false && contextPrimerBadBody?.error?.code === "invalid_company_id",
+      JSON.stringify(contextPrimerBadBody)
+    );
+
+    // 9. odoo_diff_summary argument-shaping: from_id is only forwarded when
+    // defined; a bogus from_id must reach Odoo's from_id_not_found check.
+    const diffSummaryBad = await client.request("tools/call", {
+      name: "odoo_diff_summary",
+      arguments: { from_id: 999999999 },
+    });
+    const diffSummaryBadBody = parseToolCallText(diffSummaryBad);
+    ok(
+      "odoo_diff_summary forwards from_id -> from_id_not_found",
+      diffSummaryBadBody?.ok === false && diffSummaryBadBody?.error?.code === "from_id_not_found",
+      JSON.stringify(diffSummaryBadBody)
+    );
+
+    // 10. odoo_saas_onboarding argument-shaping: `goals` (a list, forwarded
+    // verbatim) must actually drive the match, not just `intent`.
+    const saasOnboarding = await client.request("tools/call", {
+      name: "odoo_saas_onboarding",
+      arguments: { goals: ["buy from vendor", "procurement of raw materials"] },
+    });
+    const saasOnboardingBody = parseToolCallText(saasOnboarding);
+    ok(
+      "odoo_saas_onboarding forwards goals -> matches a module",
+      saasOnboardingBody?.ok === true && Array.isArray(saasOnboardingBody?.recommended_modules) &&
+        saasOnboardingBody.recommended_modules.length > 0,
+      JSON.stringify(saasOnboardingBody)
+    );
+
+    // 11. odoo_module_install argument-shaping: the optional fields
+    // (approved/approval_reference/async/dry_run/requested_by/approval_note)
+    // must not break the already_installed short-circuit when sent alongside
+    // a module that needs no approval -- `base` is always installed, so this
+    // exercises the body builder without creating a real approval request.
+    const moduleInstall = await client.request("tools/call", {
+      name: "odoo_module_install",
+      arguments: { modules: ["base"], dry_run: true, async: true, approved: false },
+    });
+    const moduleInstallBody = parseToolCallText(moduleInstall);
+    ok(
+      "odoo_module_install forwards modules -> already_installed",
+      moduleInstallBody?.ok === true && moduleInstallBody?.status === "already_installed",
+      JSON.stringify(moduleInstallBody)
+    );
+
+    // 12. odoo_prune_audit_logs argument-shaping: retention_days is only
+    // forwarded when defined. A very large retention window (clamped to the
+    // 3650-day max) should find nothing old enough to prune in this dev
+    // database, proving the field reached bounded_retention_days() without
+    // creating a real approval request or deleting any rows.
+    const pruneAuditLogs = await client.request("tools/call", {
+      name: "odoo_prune_audit_logs",
+      arguments: { retention_days: 3650 },
+    });
+    const pruneAuditLogsBody = parseToolCallText(pruneAuditLogs);
+    ok(
+      "odoo_prune_audit_logs forwards retention_days -> nothing_to_prune",
+      pruneAuditLogsBody?.ok === true &&
+        pruneAuditLogsBody?.status === "nothing_to_prune" &&
+        pruneAuditLogsBody?.retention_days === 3650,
+      JSON.stringify(pruneAuditLogsBody)
+    );
+
+    // 13. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
       try {
@@ -225,7 +315,7 @@ async function main() {
       JSON.stringify(parseErr)
     );
 
-    // 8. unknown method -> -32601 method not found
+    // 14. unknown method -> -32601 method not found
     const unknownMethod = await client.request("totally/bogus", {});
     ok(
       "unknown method gets a -32601 error",
