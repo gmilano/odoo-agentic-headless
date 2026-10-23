@@ -1192,19 +1192,44 @@ class AgenticHeadlessController(http.Controller):
             (to_payload.get("installed_modules") or {}).get("names") or [],
         )
 
+        from_company_id = (from_payload.get("company_scope") or {}).get("company_id")
+        to_company_id = (to_payload.get("company_scope") or {}).get("company_id")
+        company_scope_mismatch = (
+            from_company_id is not None
+            and to_company_id is not None
+            and from_company_id != to_company_id
+        )
+
+        caveats = [
+            "installed_modules diff is limited to the first 80 module names captured per snapshot.",
+        ]
+        if company_scope_mismatch:
+            caveats.append(
+                f"from snapshot was scoped to company_id {from_company_id} but to snapshot "
+                f"was scoped to company_id {to_company_id}: domain_changes and net_count_delta "
+                "mix two different companies' data and are not a reliable comparison."
+            )
+
         return json_response({
             "ok": True,
             "compared": {
-                "from": {"request_log_id": from_entry["id"], "captured_at": from_entry["create_date"]},
-                "to": {"request_log_id": to_entry["id"], "captured_at": to_entry["create_date"]},
+                "from": {
+                    "request_log_id": from_entry["id"],
+                    "captured_at": from_entry["create_date"],
+                    "company_id": from_company_id,
+                },
+                "to": {
+                    "request_log_id": to_entry["id"],
+                    "captured_at": to_entry["create_date"],
+                    "company_id": to_company_id,
+                },
             },
+            "company_scope_mismatch": company_scope_mismatch,
             "changed_domain_count": len(changes),
             "net_count_delta": net_delta,
             "domain_changes": changes,
             "module_changes": module_diff,
-            "caveats": [
-                "installed_modules diff is limited to the first 80 module names captured per snapshot.",
-            ],
+            "caveats": caveats,
             "narrative": diff_summary_narrative(
                 changes, net_delta, module_diff, from_entry["create_date"], to_entry["create_date"]
             ),

@@ -2465,7 +2465,13 @@ class TestDiffSummaryDispatch(_ControllerDispatchTestCase):
         merged_headers.update(headers or {})
         self._set_request(body=body, headers=merged_headers)
 
-    def _seed_snapshot_log(self, erp_surface, module_names):
+    def _seed_snapshot_log(self, erp_surface, module_names, company_id=None):
+        response_payload = {
+            "erp_surface": erp_surface,
+            "installed_modules": {"names": module_names},
+        }
+        if company_id is not None:
+            response_payload["company_scope"] = {"scoped": True, "company_id": company_id}
         return self.env["agentic.request.log"].sudo().create({
             "name": "Agentic API request",
             "endpoint": "/agentic/v1/business_snapshot",
@@ -2473,10 +2479,7 @@ class TestDiffSummaryDispatch(_ControllerDispatchTestCase):
             "status_code": 200,
             "ok": True,
             "authenticated": True,
-            "response_json": json.dumps({
-                "erp_surface": erp_surface,
-                "installed_modules": {"names": module_names},
-            }),
+            "response_json": json.dumps(response_payload),
         })
 
     def test_missing_auth_returns_401(self):
@@ -2552,6 +2555,46 @@ class TestDiffSummaryDispatch(_ControllerDispatchTestCase):
         body = self._body(response)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(body["error"]["code"], "identical_snapshots")
+
+    def test_mismatched_company_scope_flagged_in_response(self):
+        from_log = self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 3, "available": True}],
+            ["crm"],
+            company_id=1,
+        )
+        to_log = self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 5, "available": True}],
+            ["crm"],
+            company_id=2,
+        )
+        self._authed_request(body={})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["company_scope_mismatch"])
+        self.assertEqual(body["compared"]["from"]["company_id"], 1)
+        self.assertEqual(body["compared"]["to"]["company_id"], 2)
+        self.assertEqual(body["compared"]["from"]["request_log_id"], from_log.id)
+        self.assertEqual(body["compared"]["to"]["request_log_id"], to_log.id)
+        self.assertTrue(any("mix two different companies" in caveat for caveat in body["caveats"]))
+
+    def test_matching_company_scope_not_flagged(self):
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 3, "available": True}],
+            ["crm"],
+            company_id=1,
+        )
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 5, "available": True}],
+            ["crm"],
+            company_id=1,
+        )
+        self._authed_request(body={})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(body["company_scope_mismatch"])
+        self.assertFalse(any("mix two different companies" in caveat for caveat in body["caveats"]))
 
 
 @tagged("agentic_headless", "post_install", "-at_install")
