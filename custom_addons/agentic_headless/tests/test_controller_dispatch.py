@@ -1944,7 +1944,8 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         # AH-0177: `multi_company_readiness` used to claim, unconditionally,
         # that no endpoint accepted a company_id filter — false since
         # AH-0139/AH-0140/AH-0158 wired `resolve_company_scope()` into all
-        # eleven comprehension endpoints (AH-0182 added a twelfth: `audit_logs`).
+        # eleven comprehension endpoints (AH-0182 added a twelfth: `audit_logs`;
+        # AH-0194 added a fourteenth: `watchlist`).
         # Pin the honest list down so a future endpoint that adopts scoping
         # (or a regression that removes it) is caught here rather than only
         # in the stale prose.
@@ -1956,7 +1957,8 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertIn("entity_summary", body["read_endpoints_company_scoped"])
         self.assertIn("business_snapshot", body["read_endpoints_company_scoped"])
         self.assertIn("audit_logs", body["read_endpoints_company_scoped"])
-        self.assertEqual(len(body["read_endpoints_company_scoped"]), 13)
+        self.assertIn("watchlist", body["read_endpoints_company_scoped"])
+        self.assertEqual(len(body["read_endpoints_company_scoped"]), 14)
 
     def test_single_company_gaps_do_not_claim_endpoints_are_unscoped(self):
         # With only one company, `gaps` should be empty — and even when a
@@ -2275,6 +2277,14 @@ class TestWatchlistDispatch(_ControllerDispatchTestCase):
     polling `entity_summary` repeatedly, so its four actions
     (subscribe/unsubscribe/list/check) are worth the same auth-guard +
     happy-path + edge-case treatment every other route has.
+
+    AH-0194 closed the actual gap that comment named: `subscribe` had no
+    company guard at all (an agent could watch any foreign-company record by
+    id), and `check` returned that record's full current data in `hits` on
+    every poll. `watchlist` now calls `resolve_company_scope()` in both
+    branches and is on `COMPANY_SCOPED_READ_ENDPOINTS` — see the two
+    `test_subscribe_foreign_company_...`/`test_check_excludes_foreign_company_...`
+    cases below.
     """
 
     def setUp(self):
@@ -2431,6 +2441,75 @@ class TestWatchlistDispatch(_ControllerDispatchTestCase):
         self.assertEqual(body["hit_count"], 0)
         self.assertEqual(body["error_count"], 1)
         self.assertEqual(body["errors"][0]["error"], "model 'not.a.real.model' not available")
+
+    def test_subscribe_foreign_company_record_reports_not_found_and_succeeds_with_company_id(self):
+        # AH-0194: watchlist was never on COMPANY_SCOPED_READ_ENDPOINTS — an
+        # agent could subscribe to (and later read full detail on, via
+        # check's "hits") a record belonging to another company. Mirrors the
+        # entity_summary/batch_entity_summary precedent: not_found unless the
+        # caller explicitly passes the record's own company_id.
+        other_company = self.env["res.company"].create({"name": "AH-0194 Watchlist Foreign Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH-0194 Foreign Watchlist Customer",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={"action": "subscribe", "model": "res.partner", "id": partner.id})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404, "foreign-company record must not be watchable by default")
+        self.assertEqual(body["error"]["code"], "not_found")
+
+        self._authed_request(body={
+            "action": "subscribe",
+            "model": "res.partner",
+            "id": partner.id,
+            "company_id": other_company.id,
+        })
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["watched_id"], partner.id)
+
+    def test_check_excludes_foreign_company_hit_unless_scoped_with_all_companies(self):
+        # Same AH-0194 gap, but for `check`: a watch created with an explicit
+        # company_id override (so subscribe succeeded) must still not leak
+        # the record's current data through a default-scoped `check` call —
+        # only `all_companies: true` (or the matching company_id) may see it.
+        other_company = self.env["res.company"].create({"name": "AH-0194 Watchlist Check Foreign Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH-0194 Foreign Check Customer",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={
+            "action": "subscribe",
+            "model": "res.partner",
+            "id": partner.id,
+            "company_id": other_company.id,
+        })
+        watch_id = self._body(self.controller.watchlist())["watch_id"]
+        self.env["agentic.watchlist"].sudo().browse(watch_id).write({
+            "last_checked_at": odoo_fields.Datetime.now() - timedelta(minutes=5),
+        })
+        partner.write({"name": "AH-0194 Foreign Check Customer (renamed)"})
+
+        self._authed_request(body={"action": "check"})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["hit_count"], 0)
+        self.assertEqual(body["error_count"], 1)
+        self.assertEqual(body["errors"][0]["watch_id"], watch_id)
+
+        self._authed_request(body={"action": "check", "all_companies": True})
+        response = self.controller.watchlist()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["hit_count"], 1)
+        self.assertEqual(body["hits"][0]["watch_id"], watch_id)
+        self.assertEqual(body["hits"][0]["record"]["display_name"], "AH-0194 Foreign Check Customer (renamed)")
 
 
 @tagged("agentic_headless", "post_install", "-at_install")

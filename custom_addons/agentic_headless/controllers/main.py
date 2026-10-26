@@ -3982,6 +3982,10 @@ class AgenticHeadlessController(http.Controller):
             - ``id`` (required): integer record ID to watch.
             - ``label`` (optional): human label for this watch.
             - ``fields`` (optional): list of field names to fetch on hit.
+            - ``company_id`` / ``all_companies`` (optional): same company-scoping
+              contract as ``entity_summary``. When the resolved model carries
+              ``company_id``, subscribing to a record belonging to a different
+              company reports ``not_found`` rather than creating the watch.
             Returns ``watch_id`` for use with ``unsubscribe``.
 
         ``unsubscribe``:
@@ -3994,6 +3998,11 @@ class AgenticHeadlessController(http.Controller):
         ``check``:
             - ``since`` (optional): ISO-8601 timestamp override (default: each watch's
               ``last_checked_at``, or the watch ``create_date`` if never checked).
+            - ``company_id`` / ``all_companies`` (optional): same company-scoping
+              contract as ``entity_summary``. Applied per watch when the watched
+              model carries ``company_id``; a watch whose record has since moved
+              out of scope reports as inaccessible (same as a deleted record)
+              rather than returning its data in ``hits``.
             Reads ``write_date`` for every active watched record. If
             ``write_date > last_checked_at`` the record is a *hit*. Updates
             ``last_checked_at`` to now for each watch that was readable, and
@@ -4042,6 +4051,24 @@ class AgenticHeadlessController(http.Controller):
                 record_id = int(raw_id)
             except (TypeError, ValueError):
                 return json_error("id_required", "Provide an integer 'id' for the record to watch.", 400)
+
+            company_scope = resolve_company_scope(payload)
+            if company_scope["error"]:
+                return company_scope["error"]
+            company_domain_clause = company_scope["domain_clause"]
+            if company_domain_clause and model_exists(model_name):
+                try:
+                    available_fields = request.env[model_name].sudo().fields_get(attributes=["type"])
+                except Exception:
+                    available_fields = {}
+                if "company_id" in available_fields:
+                    scoped_domain = list(company_domain_clause) + [("id", "=", record_id)]
+                    try:
+                        in_scope = bool(request.env[model_name].sudo().search_count(scoped_domain))
+                    except Exception as exc:
+                        return json_error("company_scope_check_failed", str(exc), 500)
+                    if not in_scope:
+                        return json_error("not_found", f"No {model_name} record with id={record_id}.", 404)
 
             label = payload.get("label") or f"Watch {model_name}#{record_id}"
             raw_fields = payload.get("fields")
@@ -4123,6 +4150,11 @@ class AgenticHeadlessController(http.Controller):
             except ValueError:
                 return json_error("invalid_since", "Provide 'since' as an ISO-8601 timestamp.", 400)
 
+        company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
+        company_domain_clause = company_scope["domain_clause"]
+
         active = WL.search([("state", "=", "active")], order="id asc")
         hits = []
         unchanged = 0
@@ -4151,9 +4183,17 @@ class AgenticHeadlessController(http.Controller):
                     extra_fields = [f.strip() for f in w.watched_fields.split(",") if f.strip()]
 
                 read_fields = list({"id", "write_date", "display_name"} | set(extra_fields))
+                watched_domain = [("id", "=", w.watched_id)]
+                if company_domain_clause:
+                    try:
+                        watched_model_fields = request.env[w.watched_model].sudo().fields_get(attributes=["type"])
+                    except Exception:
+                        watched_model_fields = {}
+                    if "company_id" in watched_model_fields:
+                        watched_domain = list(company_domain_clause) + watched_domain
                 try:
                     recs = request.env[w.watched_model].sudo().search_read(
-                        [("id", "=", w.watched_id)], fields=read_fields, limit=1
+                        watched_domain, fields=read_fields, limit=1
                     )
                 except Exception:
                     recs = []
@@ -4977,6 +5017,7 @@ COMPANY_SCOPED_READ_ENDPOINTS = [
     "context_primer",
     "entity_timeline",
     "events_stream",
+    "watchlist",
 ]
 """Endpoints that call `resolve_company_scope(payload)` and so accept an
 explicit `company_id` (or `all_companies: true`) to control which company's
