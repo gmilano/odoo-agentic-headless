@@ -1958,7 +1958,8 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertIn("business_snapshot", body["read_endpoints_company_scoped"])
         self.assertIn("audit_logs", body["read_endpoints_company_scoped"])
         self.assertIn("watchlist", body["read_endpoints_company_scoped"])
-        self.assertEqual(len(body["read_endpoints_company_scoped"]), 14)
+        self.assertIn("approval_requests", body["read_endpoints_company_scoped"])
+        self.assertEqual(len(body["read_endpoints_company_scoped"]), 15)
 
     def test_single_company_gaps_do_not_claim_endpoints_are_unscoped(self):
         # With only one company, `gaps` should be empty — and even when a
@@ -2263,6 +2264,65 @@ class TestApprovalRequestsDispatch(_ControllerDispatchTestCase):
         body = self._body(self.controller.approval_requests())
         refs = [item["approval_reference"] for item in body["approval_requests"]]
         self.assertLess(refs.index(high_ref), refs.index(low_ref))
+
+    def test_list_excludes_request_targeting_foreign_company_write_unless_scoped(self):
+        # AH-0195: agentic.approval.request carries no company_id of its own, so the
+        # approval queue used to list every pending plan regardless of which company's
+        # records its write operations touched — the same "arbitrary id, no scope list
+        # entry" pattern AH-0194 closed for watchlist. A plan writing to a foreign-company
+        # record must not surface in the default-scoped list, only with an explicit
+        # company_id override.
+        other_company = self.env["res.company"].create({"name": "AH-0195 Approval Foreign Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH-0195 Foreign Approval Customer",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={
+            "action": "create",
+            "goal": "AH-0195 foreign write plan",
+            "operations": [{
+                "operation": "write",
+                "payload": {"model": "res.partner", "ids": [partner.id], "values": {"ref": "AH-0195"}},
+            }],
+        })
+        create_body = self._body(self.controller.approval_requests())
+        approval_reference = create_body["approval_request"]["approval_reference"]
+
+        self._authed_request(body={"action": "list", "limit": 100})
+        body = self._body(self.controller.approval_requests())
+        refs = [item["approval_reference"] for item in body["approval_requests"]]
+        self.assertNotIn(approval_reference, refs, "foreign-company write plan must not appear in default-scoped list")
+        self.assertTrue(body["company_scoped"])
+
+        self._authed_request(body={"action": "list", "limit": 100, "company_id": other_company.id})
+        body = self._body(self.controller.approval_requests())
+        refs = [item["approval_reference"] for item in body["approval_requests"]]
+        self.assertIn(approval_reference, refs)
+
+    def test_list_all_companies_overrides_default_scope_for_approval_requests(self):
+        other_company = self.env["res.company"].create({"name": "AH-0195 Approval All Companies Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH-0195 All Companies Customer",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={
+            "action": "create",
+            "goal": "AH-0195 all_companies override plan",
+            "operations": [{
+                "operation": "write",
+                "payload": {"model": "res.partner", "ids": [partner.id], "values": {"ref": "AH-0195"}},
+            }],
+        })
+        create_body = self._body(self.controller.approval_requests())
+        approval_reference = create_body["approval_request"]["approval_reference"]
+
+        self._authed_request(body={"action": "list", "limit": 100, "all_companies": True})
+        body = self._body(self.controller.approval_requests())
+        refs = [item["approval_reference"] for item in body["approval_requests"]]
+        self.assertIn(approval_reference, refs)
+        self.assertFalse(body["company_scoped"])
 
 
 class TestWatchlistDispatch(_ControllerDispatchTestCase):

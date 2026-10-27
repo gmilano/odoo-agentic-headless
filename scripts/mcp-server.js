@@ -221,6 +221,17 @@ const TOOLS = [
             "or risk (highest-risk first, ties broken oldest-first)",
           default: "newest",
         },
+        company_id: {
+          type: "integer",
+          description:
+            "For action=list: exclude requests whose write operations target a different company's records than this one. Only applies to models with a company_id field.",
+        },
+        all_companies: {
+          type: "boolean",
+          description:
+            "For action=list: set true to disable company scoping and list approvals across every company (default is scoped to the active company).",
+          default: false,
+        },
       },
     },
   },
@@ -1199,7 +1210,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.65.0",
+        version: "19.0.1.66.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

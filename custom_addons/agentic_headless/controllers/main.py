@@ -2423,21 +2423,54 @@ class AgenticHeadlessController(http.Controller):
                 f"sort must be one of: {', '.join(sorted(APPROVAL_REQUEST_SORT_ORDERS))}.",
                 400,
             )
-        if sort == "risk":
-            # Selection field order is alphabetical ("high" < "low" < "medium"), not
-            # severity, so a SQL `order=` string can't put high-risk first. Fetch the
-            # full matching set unordered and rank in Python instead — matches the
-            # "oldest unactioned approval" style view named in AH-0175's follow-up.
-            all_records = approval_model.search(domain)
-            ranked = sorted(
-                all_records,
-                key=lambda rec: (-APPROVAL_RISK_RANK.get(rec.risk, 0), rec.create_date, rec.id),
-            )
-            records = approval_model.concat(*ranked[offset:offset + limit])
+
+        company_scope = resolve_company_scope(payload)
+        if company_scope["error"]:
+            return company_scope["error"]
+        company_domain_clause = company_scope["domain_clause"]
+
+        total_matching = approval_model.search_count(domain)
+        if company_domain_clause is None:
+            company_scoped = False
+            if sort == "risk":
+                # Selection field order is alphabetical ("high" < "low" < "medium"), not
+                # severity, so a SQL `order=` string can't put high-risk first. Fetch the
+                # full matching set unordered and rank in Python instead — matches the
+                # "oldest unactioned approval" style view named in AH-0175's follow-up.
+                all_records = approval_model.search(domain)
+                ranked = sorted(
+                    all_records,
+                    key=lambda rec: (-APPROVAL_RISK_RANK.get(rec.risk, 0), rec.create_date, rec.id),
+                )
+                records = approval_model.concat(*ranked[offset:offset + limit])
+            else:
+                records = approval_model.search(
+                    domain, order=APPROVAL_REQUEST_SORT_ORDERS[sort], limit=limit, offset=offset
+                )
         else:
-            records = approval_model.search(
-                domain, order=APPROVAL_REQUEST_SORT_ORDERS[sort], limit=limit, offset=offset
-            )
+            # approval_reference carries no direct company_id (AH-0195, same gap
+            # AH-0194 closed for watchlist): fetch a wider candidate window ordered as
+            # requested, then drop requests whose write operations target records
+            # outside the resolved company scope, filtering/paginating client-side.
+            company_scoped = True
+            company_field_cache = {}
+            if sort == "risk":
+                all_records = approval_model.search(domain)
+                ranked = sorted(
+                    all_records,
+                    key=lambda rec: (-APPROVAL_RISK_RANK.get(rec.risk, 0), rec.create_date, rec.id),
+                )
+                candidates = approval_model.concat(*ranked)
+            else:
+                internal_limit = min(1000, max((offset + limit) * 10, 500))
+                candidates = approval_model.search(
+                    domain, order=APPROVAL_REQUEST_SORT_ORDERS[sort], limit=internal_limit
+                )
+            filtered = [
+                rec for rec in candidates
+                if _approval_request_in_company_scope(rec, company_domain_clause, company_field_cache)
+            ]
+            records = approval_model.concat(*filtered[offset:offset + limit])
         # A caller filtering down to one specific approval_reference (e.g. to inspect
         # what exactly was approved before resubmitting to execute_plan, or to debug
         # an approval_reference_plan_mismatch) is doing a single-record lookup, not a
@@ -2459,10 +2492,18 @@ class AgenticHeadlessController(http.Controller):
                 "offset": offset,
             },
             "count": len(records),
-            "total_matching": approval_model.search_count(domain),
+            "total_matching": total_matching,
             "approval_requests": [
                 serialize_approval_request(record, include_plan=include_plan) for record in records
             ],
+            "company_scope": dict(company_scope["report"], **{
+                "note": (
+                    "Best-effort: only requests whose write operations reference a record id "
+                    "on a company_id-carrying model are checked; requests with no such write "
+                    "operation (create/search_read-only plans) always pass through."
+                ),
+            }),
+            "company_scoped": company_scoped,
         })
 
     @http.route(
@@ -5018,6 +5059,7 @@ COMPANY_SCOPED_READ_ENDPOINTS = [
     "entity_timeline",
     "events_stream",
     "watchlist",
+    "approval_requests",
 ]
 """Endpoints that call `resolve_company_scope(payload)` and so accept an
 explicit `company_id` (or `all_companies: true`) to control which company's
@@ -6234,6 +6276,64 @@ def _audit_query_log_in_company_scope(log, company_domain_clause, company_field_
         return True
 
     return in_scope_count > 0
+
+
+def _approval_request_in_company_scope(record, company_domain_clause, company_field_cache):
+    """True if this approval request should be visible under company_domain_clause.
+
+    Fail-open, mirroring `_audit_query_log_in_company_scope`: `agentic.approval.request`
+    carries no company_id of its own, so scoping is inferred from the record ids its
+    `normalized_operations_json` actually references. Only `write` operations touch an
+    existing record (`create` makes a new one; `search_read` carries a domain, not a
+    specific id) so those are the only operations checked. A request is excluded only
+    when at least one write operation targets a company_id-carrying model and none of
+    its ids resolve inside the scoped company; a plan with no checkable write operation
+    always passes through.
+    """
+    try:
+        operations = json.loads(record.normalized_operations_json or "[]")
+    except (ValueError, TypeError):
+        operations = []
+    if not isinstance(operations, list):
+        return True
+
+    checkable = False
+    for operation in operations:
+        if not isinstance(operation, dict) or operation.get("operation") != "write":
+            continue
+        model_name = operation.get("model")
+        payload = operation.get("payload")
+        if not model_name or not isinstance(payload, dict):
+            continue
+        ids = payload.get("ids")
+        if not isinstance(ids, list):
+            continue
+        ids = [item for item in ids if isinstance(item, int) and not isinstance(item, bool)]
+        if not ids:
+            continue
+
+        if model_name not in company_field_cache:
+            has_company_field = False
+            if model_exists(model_name):
+                try:
+                    has_company_field = "company_id" in request.env[model_name].sudo().fields_get(attributes=["type"])
+                except Exception:
+                    has_company_field = False
+            company_field_cache[model_name] = has_company_field
+        if not company_field_cache[model_name]:
+            continue
+
+        checkable = True
+        try:
+            in_scope_count = request.env[model_name].sudo().search_count(
+                list(company_domain_clause) + [("id", "in", ids)]
+            )
+        except Exception:
+            return True
+        if in_scope_count > 0:
+            return True
+
+    return not checkable
 
 
 def parse_natural_language_query(text):
