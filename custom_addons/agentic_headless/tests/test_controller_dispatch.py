@@ -3139,3 +3139,148 @@ class TestPlanAndSubmitDispatch(_ControllerDispatchTestCase):
         self.assertEqual(
             body["execution_contract"]["approval_reference"], approval_reference
         )
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestPermissionProfilesDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/permission_profiles` (AH-0104) has had `profile_directory()`
+    unit-covered only indirectly via `capabilities`' dispatch tests -- the
+    route itself, including its `key_bound` vs `header` mode switch, had zero
+    dispatch-level coverage. Closes one of the two zero-dispatch-coverage
+    discovery endpoints named in the AH-0196 re-skim (alongside
+    `risk_classification`): no `enforce_profile()` call, so every known
+    profile can read this endpoint regardless of active profile."""
+
+    def test_no_key_configured_returns_503(self):
+        response = self.controller.permission_profiles()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(body["error"]["code"], "api_key_not_configured")
+
+    def test_wrong_token_returns_401(self):
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        self._set_request(headers={"Authorization": "Bearer wrong-key"})
+        response = self.controller.permission_profiles()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_header_mode_reports_active_profile_from_header(self):
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        self._set_request(headers={
+            "Authorization": "Bearer correct-key",
+            "X-Agentic-Profile": "finance",
+        })
+        response = self.controller.permission_profiles()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["mode"], "header")
+        self.assertFalse(body["selection"]["key_bound_mode"])
+        self.assertEqual(body["active_profile"]["name"], "finance")
+        self.assertEqual(body["default_profile"], "admin")
+        profile_names = {entry["name"] for entry in body["profiles"]}
+        self.assertEqual(profile_names, {"executive", "ops", "finance", "admin"})
+
+    def test_key_bound_mode_reports_profile_locked_to_key(self):
+        os.environ["AGENTIC_HEADLESS_API_KEYS"] = "k1:executive"
+        self._set_request(headers={
+            "Authorization": "Bearer k1",
+            "X-Agentic-Profile": "admin",
+        })
+        response = self.controller.permission_profiles()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["mode"], "key_bound")
+        self.assertTrue(body["selection"]["key_bound_mode"])
+        self.assertEqual(body["active_profile"]["name"], "executive")
+
+    def test_unknown_profile_header_returns_403(self):
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+        self._set_request(headers={
+            "Authorization": "Bearer correct-key",
+            "X-Agentic-Profile": "not-a-real-profile",
+        })
+        response = self.controller.permission_profiles()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(body["error"]["code"], "unknown_profile")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestRiskClassificationDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/risk_classification` (AH-0105) wraps the already
+    unit-tested `classify_operations_risk()` helper (`test_risk_classifier.py`)
+    but had never been exercised through the bound route itself -- the three
+    input shapes it accepts (`plan.operations`, bare `operations` list, a
+    single `operation` object) and its request-shape error branches had zero
+    dispatch-level coverage. The other of the two zero-dispatch-coverage
+    discovery endpoints named in the AH-0196 re-skim. No `enforce_profile()`
+    call either: this only classifies a caller-supplied operations list, it
+    never reads or writes a real record, so every profile may call it."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"operations": []})
+        response = self.controller.risk_classification()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_operations_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.risk_classification()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_classification_request")
+
+    def test_too_many_operations_returns_400(self):
+        self._authed_request(body={
+            "operations": [{"operation": "search_read", "model": "res.partner"}] * 51,
+        })
+        response = self.controller.risk_classification()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "too_many_operations")
+
+    def test_single_operation_object_is_wrapped_and_classified(self):
+        self._authed_request(body={"operation": "search_read", "model": "res.partner"})
+        response = self.controller.risk_classification()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["executes"])
+        self.assertEqual(body["classification"]["operation_count"], 1)
+        self.assertEqual(body["classification"]["risk"], "low")
+        self.assertFalse(body["classification"]["requires_approval"])
+
+    def test_plan_operations_shape_classifies_destructive_as_high_risk(self):
+        self._authed_request(body={
+            "plan": {"operations": [{"operation": "unlink", "model": "res.partner", "id": 1}]},
+        })
+        response = self.controller.risk_classification()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["classification"]["risk"], "high")
+        self.assertTrue(body["classification"]["destructive"])
+        self.assertTrue(body["classification"]["requires_approval"])
+        self.assertIn("financial_models", body["policy"])
+        self.assertIn("/agentic/v1/approval_requests", body["next_step"])
+
+    def test_financial_model_write_classifies_as_high_risk(self):
+        self._authed_request(body={
+            "operations": [{"operation": "write", "model": "account.move", "id": 1, "values": {"state": "posted"}}],
+        })
+        response = self.controller.risk_classification()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["classification"]["risk"], "high")
+        self.assertTrue(body["classification"]["financial"])
