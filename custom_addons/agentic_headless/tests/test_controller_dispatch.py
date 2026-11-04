@@ -3284,3 +3284,126 @@ class TestRiskClassificationDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["classification"]["risk"], "high")
         self.assertTrue(body["classification"]["financial"])
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestSearchReadDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/search_read` is the oldest endpoint in the addon (AH-0002,
+    the very first headless CRUD route) and, per the AH-0196 daily note's
+    re-skim, the one route with zero test coverage at any level -- not even
+    a helper-level unit test, unlike every other endpoint that had at least
+    that before getting dispatch-level coverage.
+
+    It is also not on `COMPANY_SCOPED_READ_ENDPOINTS`: it is the raw,
+    generic `model.search_read(domain, fields, offset, limit, order)`
+    passthrough and never calls `resolve_company_scope()` or
+    `enforce_profile()`, so it is intentionally out of scope for a
+    company-guard fix here -- these tests pin its current (profile- and
+    company-agnostic) behavior so a future change is a deliberate decision,
+    not a silent regression.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"model": "res.partner"})
+        response = self.controller.search_read()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_model_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.search_read()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_model")
+
+    def test_unknown_model_returns_404(self):
+        self._authed_request(body={"model": "not.a.real.model"})
+        response = self.controller.search_read()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "unknown_model")
+
+    def test_domain_and_fields_return_matching_rows(self):
+        self.env["res.partner"].create({
+            "name": "AH0197SearchReadCustomer",
+            "customer_rank": 1,
+        })
+        self._authed_request(body={
+            "model": "res.partner",
+            "domain": [["name", "=", "AH0197SearchReadCustomer"]],
+            "fields": ["name", "customer_rank"],
+        })
+        response = self.controller.search_read()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["count"], 1)
+        self.assertEqual(body["rows"][0]["name"], "AH0197SearchReadCustomer")
+        self.assertEqual(set(body["rows"][0].keys()), {"id", "name", "customer_rank"})
+
+    def test_default_domain_and_limit_apply_when_omitted(self):
+        self._authed_request(body={"model": "res.partner"})
+        response = self.controller.search_read()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertLessEqual(body["count"], 80)
+
+    def test_limit_is_bounded_to_max_limit(self):
+        self._authed_request(body={"model": "res.partner", "limit": 99999})
+        response = self.controller.search_read()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertLessEqual(body["count"], agentic_main.MAX_LIMIT)
+
+    def test_offset_skips_records_by_order(self):
+        base_name = "AH0197SearchReadOffset"
+        for index in range(3):
+            self.env["res.partner"].create({"name": f"{base_name}{index}"})
+        domain = [["name", "like", base_name]]
+        self._authed_request(body={
+            "model": "res.partner",
+            "domain": domain,
+            "fields": ["name"],
+            "order": "name asc",
+        })
+        full_response = self.controller.search_read()
+        full_body = self._body(full_response)
+
+        self._authed_request(body={
+            "model": "res.partner",
+            "domain": domain,
+            "fields": ["name"],
+            "order": "name asc",
+            "offset": 1,
+        })
+        offset_response = self.controller.search_read()
+        offset_body = self._body(offset_response)
+
+        self.assertEqual(offset_body["count"], full_body["count"] - 1)
+        self.assertEqual(offset_body["rows"][0]["name"], full_body["rows"][1]["name"])
+
+    def test_cross_company_record_is_visible_without_company_scoping(self):
+        other_company = self.env["res.company"].create({"name": "AH0197OtherCo"})
+        self.env["res.partner"].create({
+            "name": "AH0197ForeignCompanyPartner",
+            "company_id": other_company.id,
+        })
+        self._authed_request(body={
+            "model": "res.partner",
+            "domain": [["name", "=", "AH0197ForeignCompanyPartner"]],
+        })
+        response = self.controller.search_read()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["count"], 1)
