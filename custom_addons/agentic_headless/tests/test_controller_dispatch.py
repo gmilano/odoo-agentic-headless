@@ -1,5 +1,6 @@
 import json
 import os
+import re
 
 from datetime import timedelta
 from unittest.mock import patch
@@ -3407,3 +3408,99 @@ class TestSearchReadDispatch(_ControllerDispatchTestCase):
         body = self._body(response)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["count"], 1)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestOkfBundleDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/okf_bundle` (AH-0012) had helper-level coverage only
+    (`test_okf_bundle.py` exercises `build_okf_bundle()` directly), never
+    through the bound route -- the gap AH-0197's daily note named as the
+    best next target after `search_read`.
+
+    It is `type="http"` (GET or POST, body optional) rather than the usual
+    JSON POST routes, and it is intentionally not on
+    `COMPANY_SCOPED_READ_ENDPOINTS`: it exports the whole dev company's
+    static catalog/schema shape, not a per-id lookup, which AH-0195's
+    daily note already identified as a different (and already-documented)
+    scope question than the "arbitrary id" leak pattern fixed elsewhere.
+    These tests pin that current behavior plus the route-level auth guard
+    and the `sample_limit` capping that is otherwise only proven against
+    `build_okf_bundle()` in isolation.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    @staticmethod
+    def _find_file(body, path):
+        return next((f for f in body["files"] if f["path"] == path), None)
+
+    @staticmethod
+    def _domain_file_sample(body, path):
+        domain_file = TestOkfBundleDispatch._find_file(body, path)
+        match = re.search(r"```json\n(.*?)\n```", domain_file["content"], re.DOTALL)
+        return json.loads(match.group(1)) if match else []
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={})
+        response = self.controller.okf_bundle()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_default_request_returns_full_bundle_shape(self):
+        self._authed_request(body={})
+        response = self.controller.okf_bundle()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["okf_version"], "0.1")
+        self.assertEqual(body["bundle_name"], "odoo-agentic-headless")
+        self.assertTrue(body["generated_at"])
+        self.assertEqual(body["file_count"], len(body["files"]))
+
+        expected_count = (
+            4
+            + len(agentic_main.ERP_MODEL_CATALOG)
+            + len(agentic_main.ALLOWED_OPERATIONS)
+            + len(agentic_main.ENTITY_SUMMARY_CONFIG)
+        )
+        self.assertEqual(body["file_count"], expected_count)
+
+    def test_fixed_files_are_present_with_markdown_content_type(self):
+        self._authed_request(body={})
+        response = self.controller.okf_bundle()
+        body = self._body(response)
+        for path in ("index.md", "log.md", "business/company.md", "business/capabilities.md"):
+            okf_file = self._find_file(body, path)
+            self.assertIsNotNone(okf_file, f"expected {path} in bundle")
+            self.assertEqual(okf_file["content_type"], "text/markdown; charset=utf-8")
+
+    def test_domain_and_operation_files_cover_the_catalogs(self):
+        self._authed_request(body={})
+        response = self.controller.okf_bundle()
+        body = self._body(response)
+        self.assertIsNotNone(self._find_file(body, "domains/contacts.md"))
+        self.assertIsNotNone(self._find_file(body, "domains/crm_pipeline.md"))
+        first_operation = agentic_main.ALLOWED_OPERATIONS[0]
+        self.assertIsNotNone(self._find_file(body, f"operations/{first_operation['name']}.md"))
+
+    def test_sample_limit_caps_domain_examples_at_requested_value(self):
+        self._authed_request(body={"sample_limit": 1})
+        response = self.controller.okf_bundle()
+        body = self._body(response)
+        sample = self._domain_file_sample(body, "domains/contacts.md")
+        self.assertLessEqual(len(sample), 1)
+
+    def test_sample_limit_is_capped_at_ten_even_when_requested_higher(self):
+        self._authed_request(body={"sample_limit": 9999})
+        response = self.controller.okf_bundle()
+        body = self._body(response)
+        sample = self._domain_file_sample(body, "domains/contacts.md")
+        self.assertLessEqual(len(sample), 10)
