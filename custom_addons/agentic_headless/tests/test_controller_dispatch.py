@@ -3504,3 +3504,103 @@ class TestOkfBundleDispatch(_ControllerDispatchTestCase):
         body = self._body(response)
         sample = self._domain_file_sample(body, "domains/contacts.md")
         self.assertLessEqual(len(sample), 10)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestModuleInstallStatusDispatch(_ControllerDispatchTestCase):
+    """`/agentic/v1/module_install_status` (AH-0147) had helper-level
+    coverage only (`test_module_install_status.py` exercises
+    `module_install_status_summary()` directly), never through the bound
+    route -- the gap AH-0198's daily note named as the best next target
+    after `okf_bundle`.
+
+    These tests drive the actual route, so they also prove the parts the
+    helper-level test can't: `missing_approval_reference`/`approval_not_found`
+    error shapes, that an approval's linked `scheduled_cron_id` is read back
+    into the response's `scheduled_job` block, and that `approval_request`
+    in the response includes the execution result once consumed.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIC_HEADLESS_API_KEY"] = "correct-key"
+
+    def _authed_request(self, body=None, headers=None):
+        merged_headers = {"Authorization": "Bearer correct-key"}
+        merged_headers.update(headers or {})
+        self._set_request(body=body, headers=merged_headers)
+
+    def _make_approval(self, status, modules=None):
+        modules = modules if modules is not None else ["hr"]
+        return self.env["agentic.approval.request"].create({
+            "name": "Test module install approval",
+            "status": status,
+            "risk": "high",
+            "requested_by": "test-suite",
+            "plan_json": json.dumps({"intent": "module_install", "modules": modules}),
+            "normalized_operations_json": json.dumps(
+                [{"operation": "module_install", "payload": {"modules": modules}}]
+            ),
+        })
+
+    def test_missing_auth_returns_401(self):
+        self._set_request(body={"approval_reference": "AHR-000001"})
+        response = self.controller.module_install_status()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+    def test_missing_approval_reference_returns_400(self):
+        self._authed_request(body={})
+        response = self.controller.module_install_status()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "missing_approval_reference")
+
+    def test_unknown_approval_reference_returns_404(self):
+        self._authed_request(body={"approval_reference": "AHR-999999"})
+        response = self.controller.module_install_status()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "approval_not_found")
+
+    def test_pending_approval_reports_pending_summary(self):
+        record = self._make_approval("pending")
+        self._authed_request(body={"approval_reference": record.approval_reference})
+        response = self.controller.module_install_status()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["status_summary"], "pending_approval")
+        self.assertIsNone(body["scheduled_job"])
+        self.assertEqual(body["approval_request"]["approval_reference"], record.approval_reference)
+
+    def test_approved_with_scheduled_cron_reports_scheduled_job(self):
+        record = self._make_approval("approved")
+        cron = self.env["ir.cron"].sudo().create({
+            "name": "Test module install cron",
+            "model_id": self.env["ir.model"]._get_id("agentic.approval.request"),
+            "state": "code",
+            "code": "pass",
+            "active": True,
+        })
+        record.write({"scheduled_cron_id": cron.id})
+
+        self._authed_request(body={"approval_reference": record.approval_reference})
+        response = self.controller.module_install_status()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["status_summary"], "scheduled_pending")
+        self.assertEqual(body["scheduled_job"]["cron_id"], cron.id)
+        self.assertEqual(body["scheduled_job"]["failure_count"], 0)
+
+    def test_consumed_approval_reports_consumed_with_execution_result(self):
+        record = self._make_approval("approved")
+        record.action_mark_consumed(execution_result_json=json.dumps({"executed_count": 1}))
+
+        self._authed_request(body={"approval_reference": record.approval_reference})
+        response = self.controller.module_install_status()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["status_summary"], "consumed")
+        self.assertEqual(body["approval_request"]["execution_result"], {"executed_count": 1})
