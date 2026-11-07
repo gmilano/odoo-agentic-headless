@@ -3604,3 +3604,110 @@ class TestModuleInstallStatusDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["status_summary"], "consumed")
         self.assertEqual(body["approval_request"]["execution_result"], {"executed_count": 1})
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestMobileApprovalsDispatch(_ControllerDispatchTestCase):
+    """`/agentic/ui/approvals` (AH-0109) had zero dispatch-level coverage --
+    the last route family AH-0199's daily note flagged as untested. Unlike
+    every other route covered by this file, it is `type="http"` with
+    `auth="user"` rather than a JSON route guarded by `require_api_key`, so
+    there is no auth-guard case to pin here: Odoo's own session-auth layer
+    rejects unauthenticated requests before the controller method ever
+    runs. The method reads query params off `request.params` (not a JSON
+    body), so these tests set that dict directly instead of using
+    `_set_request`'s `body=` path.
+
+    Only the GET list route (`mobile_approvals`) is covered here. The four
+    POST action routes (`demo`, `approve`, `reject`, `execute`) all finish
+    by calling `redirect_mobile_approvals`, which calls `request.redirect`
+    -- a werkzeug feature `_HttpRequestStub` doesn't model -- and `execute`
+    additionally reads `request.httprequest.remote_addr`/`user_agent` for
+    `log_ui_execution`. Follow-up: extend `_HttpRequestStub` with a
+    `redirect` stub and `remote_addr`/`user_agent` so those four routes can
+    get the same dispatch-level coverage.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # This dev database carries real `agentic.approval.request` records
+        # from the daily loop's own manual smoke tests and demo seed data
+        # (AH-0109/AH-0203). Unlike every other model this file's tests
+        # touch, `mobile_approvals` has no auth-scoped/company-scoped filter
+        # to pin against -- it's a plain `search([], limit=20)` -- so the
+        # empty-state and scoping assertions below need a clean slate,
+        # not a narrower domain. TransactionCase rolls this back after
+        # each test.
+        self.env["agentic.approval.request"].search([]).unlink()
+
+    def _make_approval(self, status="pending", goal="Escalate demo customer", risk="medium"):
+        return self.env["agentic.approval.request"].create({
+            "name": goal,
+            "goal": goal,
+            "status": status,
+            "risk": risk,
+            "requested_by": "test-suite",
+            "plan_json": json.dumps({"operations": []}),
+            "normalized_operations_json": json.dumps([]),
+        })
+
+    def _get(self, params=None):
+        self.request_stub.params = dict(params or {})
+        return self.controller.mobile_approvals()
+
+    def test_empty_list_renders_empty_state(self):
+        response = self._get()
+        self.assertIsInstance(response, Response)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("text/html", response.content_type)
+        html = response.get_data(as_text=True)
+        self.assertIn("No approval requests yet", html)
+
+    def test_pending_record_renders_card_with_approve_and_reject_buttons(self):
+        record = self._make_approval(status="pending", goal="Escalate Glob.ai demo customer follow-up")
+        html = self._get().get_data(as_text=True)
+        self.assertIn(record.approval_reference, html)
+        self.assertIn("Escalate Glob.ai demo customer follow-up", html)
+        self.assertIn(f"/agentic/ui/approvals/{record.id}/approve", html)
+        self.assertIn(f"/agentic/ui/approvals/{record.id}/reject", html)
+        self.assertNotIn(f"/agentic/ui/approvals/{record.id}/execute", html)
+
+    def test_approved_record_renders_execute_button_only(self):
+        record = self._make_approval(status="approved")
+        html = self._get().get_data(as_text=True)
+        self.assertIn(f"/agentic/ui/approvals/{record.id}/execute", html)
+        self.assertNotIn(f"/agentic/ui/approvals/{record.id}/approve", html)
+        self.assertNotIn(f"/agentic/ui/approvals/{record.id}/reject", html)
+
+    def test_consumed_record_renders_no_action_buttons(self):
+        record = self._make_approval(status="approved")
+        record.action_mark_consumed(execution_result_json=json.dumps({"executed_count": 0}))
+        html = self._get().get_data(as_text=True)
+        self.assertIn(record.approval_reference, html)
+        self.assertNotIn(f"/agentic/ui/approvals/{record.id}/approve", html)
+        self.assertNotIn(f"/agentic/ui/approvals/{record.id}/execute", html)
+
+    def test_approval_reference_param_scopes_results_to_one_record(self):
+        matching = self._make_approval(goal="Matches the filter")
+        other = self._make_approval(goal="Should be excluded")
+        html = self._get({"approval_reference": matching.approval_reference}).get_data(as_text=True)
+        self.assertIn("Matches the filter", html)
+        self.assertNotIn("Should be excluded", html)
+
+    def test_unknown_approval_reference_param_renders_empty_state(self):
+        self._make_approval()
+        html = self._get({"approval_reference": "AHR-999999"}).get_data(as_text=True)
+        self.assertIn("No approval requests yet", html)
+
+    def test_notice_and_error_params_render_as_escaped_html(self):
+        html = self._get({
+            "notice": "Approved AHR-000001.",
+            "error": "<b>boom</b>",
+        }).get_data(as_text=True)
+        self.assertIn('<div class="notice">Approved AHR-000001.</div>', html)
+        self.assertIn('<div class="error">&lt;b&gt;boom&lt;/b&gt;</div>', html)
+
+    def test_no_notice_or_error_params_omit_those_divs(self):
+        html = self._get().get_data(as_text=True)
+        self.assertNotIn('class="notice"', html)
+        self.assertNotIn('class="error"', html)
