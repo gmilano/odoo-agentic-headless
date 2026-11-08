@@ -4,6 +4,7 @@ import re
 
 from datetime import timedelta
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from odoo import fields as odoo_fields
 from odoo.http import Response
@@ -20,19 +21,31 @@ _ENV_KEYS = (
 )
 
 
+class _UserAgentStub:
+    """Minimal stand-in for werkzeug's parsed User-Agent object: the
+    controller layer only ever reads the ``.string`` attribute
+    (log_ui_execution)."""
+
+    def __init__(self, value):
+        self.string = value
+
+
 class _HttpRequestStub:
     """Minimal stand-in for werkzeug's request object.
 
     Exposes just what the controller layer touches: ``headers`` (auth
     header lookup in require_api_key/resolve_active_profile), ``get_data``
-    (read_json's JSON body decode), and ``path`` (log_api_response's
-    operation-name derivation).
+    (read_json's JSON body decode), ``path`` (log_api_response's
+    operation-name derivation), and ``remote_addr``/``user_agent``
+    (log_ui_execution's audit-log row for `/agentic/ui/approvals/.../execute`).
     """
 
-    def __init__(self, body=None, path="/agentic/v1/test", headers=None):
+    def __init__(self, body=None, path="/agentic/v1/test", headers=None, remote_addr="127.0.0.1", user_agent="dispatch-test-agent/1.0"):
         self.headers = dict(headers or {})
         self._body = json.dumps(body) if body is not None else "{}"
         self.path = path
+        self.remote_addr = remote_addr
+        self.user_agent = _UserAgentStub(user_agent)
 
     def get_data(self, as_text=False):
         return self._body if as_text else self._body.encode()
@@ -68,7 +81,9 @@ class _ControllerDispatchTestCase(TransactionCase):
 
     def _make_request_stub(self, body=None, path="/agentic/v1/test", headers=None):
         class _RequestStub:
-            pass
+            @staticmethod
+            def redirect(location, code=303):
+                return Response(status=code, headers=[("Location", location)])
 
         stub = _RequestStub()
         stub.env = self.env
@@ -89,6 +104,17 @@ class _ControllerDispatchTestCase(TransactionCase):
     def _body(self, response):
         self.assertIsInstance(response, Response)
         return json.loads(response.get_data(as_text=True))
+
+    def _redirect_params(self, response):
+        """Decode a `redirect_mobile_approvals(...)` response's query string
+        back into a dict, mirroring how a real browser would re-GET
+        `/agentic/ui/approvals?...` after following the 303."""
+        self.assertIsInstance(response, Response)
+        self.assertEqual(response.status_code, 303)
+        location = response.headers["Location"]
+        path, _, query = location.partition("?")
+        self.assertEqual(path, "/agentic/ui/approvals")
+        return path, {key: value[0] for key, value in parse_qs(query).items()}
 
 
 @tagged("agentic_headless", "post_install", "-at_install")
@@ -3619,13 +3645,10 @@ class TestMobileApprovalsDispatch(_ControllerDispatchTestCase):
     `_set_request`'s `body=` path.
 
     Only the GET list route (`mobile_approvals`) is covered here. The four
-    POST action routes (`demo`, `approve`, `reject`, `execute`) all finish
-    by calling `redirect_mobile_approvals`, which calls `request.redirect`
-    -- a werkzeug feature `_HttpRequestStub` doesn't model -- and `execute`
-    additionally reads `request.httprequest.remote_addr`/`user_agent` for
-    `log_ui_execution`. Follow-up: extend `_HttpRequestStub` with a
-    `redirect` stub and `remote_addr`/`user_agent` so those four routes can
-    get the same dispatch-level coverage.
+    POST action routes (`demo`, `approve`, `reject`, `execute`) are covered
+    by the dedicated classes below -- they needed `_RequestStub.redirect`
+    and `_HttpRequestStub.remote_addr`/`user_agent` stubs this base class
+    didn't have until now.
     """
 
     def setUp(self):
@@ -3711,3 +3734,189 @@ class TestMobileApprovalsDispatch(_ControllerDispatchTestCase):
         html = self._get().get_data(as_text=True)
         self.assertNotIn('class="notice"', html)
         self.assertNotIn('class="error"', html)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestMobileCreateDemoApprovalDispatch(_ControllerDispatchTestCase):
+    """`/agentic/ui/approvals/demo` (AH-0109). Builds a demo write operation
+    (res.partner or crm.lead, whichever `demo_write_operation` picks) and
+    submits it as a brand-new pending approval, then redirects back to the
+    list with `approval_reference`/`notice` set."""
+
+    def test_approval_queue_unavailable_redirects_with_error(self):
+        with patch.object(agentic_main, "approval_queue_available", return_value=False):
+            response = self.controller.mobile_create_demo_approval()
+        _, params = self._redirect_params(response)
+        self.assertNotIn("approval_reference", params)
+        self.assertEqual(params["error"], "Approval queue is not installed yet.")
+
+    def test_creates_pending_approval_and_redirects_with_reference_and_notice(self):
+        before = self.env["agentic.approval.request"].search([])
+        response = self.controller.mobile_create_demo_approval()
+        _, params = self._redirect_params(response)
+
+        created = self.env["agentic.approval.request"].search([]) - before
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created.status, "pending")
+        self.assertEqual(created.requested_by, self.env.user.display_name)
+        self.assertEqual(params["approval_reference"], created.approval_reference)
+        self.assertIn(created.approval_reference, params["notice"])
+        operations = json.loads(created.normalized_operations_json)
+        self.assertEqual(len(operations), 1)
+        self.assertEqual(operations[0]["operation"], "write")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestMobileApproveApprovalDispatch(_ControllerDispatchTestCase):
+    """`/agentic/ui/approvals/<id>/approve` (AH-0109)."""
+
+    def _make_approval(self, status="pending"):
+        return self.env["agentic.approval.request"].create({
+            "name": "Escalate demo customer",
+            "goal": "Escalate demo customer",
+            "status": status,
+            "risk": "medium",
+            "requested_by": "test-suite",
+            "plan_json": json.dumps({"operations": []}),
+            "normalized_operations_json": json.dumps([]),
+        })
+
+    def test_unknown_id_redirects_with_error(self):
+        response = self.controller.mobile_approve_approval(approval_id=999999)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["error"], "Approval request not found.")
+        self.assertNotIn("approval_reference", params)
+
+    def test_non_pending_redirects_with_error_and_leaves_status_unchanged(self):
+        record = self._make_approval(status="rejected")
+        response = self.controller.mobile_approve_approval(approval_id=record.id)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["approval_reference"], record.approval_reference)
+        self.assertEqual(params["error"], f"{record.approval_reference} is rejected.")
+        self.assertEqual(record.status, "rejected")
+
+    def test_pending_approves_and_redirects_with_notice(self):
+        record = self._make_approval(status="pending")
+        response = self.controller.mobile_approve_approval(approval_id=record.id)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["approval_reference"], record.approval_reference)
+        self.assertEqual(params["notice"], f"Approved {record.approval_reference}.")
+        self.assertEqual(record.status, "approved")
+        self.assertEqual(record.approved_by_id.id, self.env.user.id)
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestMobileRejectApprovalDispatch(_ControllerDispatchTestCase):
+    """`/agentic/ui/approvals/<id>/reject` (AH-0109)."""
+
+    def _make_approval(self, status="pending"):
+        return self.env["agentic.approval.request"].create({
+            "name": "Escalate demo customer",
+            "goal": "Escalate demo customer",
+            "status": status,
+            "risk": "medium",
+            "requested_by": "test-suite",
+            "plan_json": json.dumps({"operations": []}),
+            "normalized_operations_json": json.dumps([]),
+        })
+
+    def test_unknown_id_redirects_with_error(self):
+        response = self.controller.mobile_reject_approval(approval_id=999999)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["error"], "Approval request not found.")
+
+    def test_non_pending_redirects_with_error_and_leaves_status_unchanged(self):
+        record = self._make_approval(status="approved")
+        response = self.controller.mobile_reject_approval(approval_id=record.id)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["error"], f"{record.approval_reference} is approved.")
+        self.assertEqual(record.status, "approved")
+
+    def test_pending_rejects_with_custom_reason_and_redirects_with_notice(self):
+        record = self._make_approval(status="pending")
+        self.request_stub.params = {"rejection_reason": "Not a real customer risk."}
+        response = self.controller.mobile_reject_approval(approval_id=record.id)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["notice"], f"Rejected {record.approval_reference}.")
+        self.assertEqual(record.status, "rejected")
+        self.assertEqual(record.rejection_reason, "Not a real customer risk.")
+
+    def test_pending_rejects_with_default_reason_when_param_missing(self):
+        record = self._make_approval(status="pending")
+        response = self.controller.mobile_reject_approval(approval_id=record.id)
+        self._redirect_params(response)
+        self.assertEqual(record.status, "rejected")
+        self.assertEqual(record.rejection_reason, "Rejected from mobile review UI.")
+
+
+@tagged("agentic_headless", "post_install", "-at_install")
+class TestMobileExecuteApprovalDispatch(_ControllerDispatchTestCase):
+    """`/agentic/ui/approvals/<id>/execute` (AH-0109). The only one of the
+    four POST routes that also reads `request.httprequest.remote_addr`/
+    `user_agent` (via `log_ui_execution`), and writes a real
+    `agentic.request.log` audit row."""
+
+    def setUp(self):
+        super().setUp()
+        self.partner = self.env["res.partner"].create({
+            "name": "Mobile Execute Test Customer",
+            "comment": "before execute",
+        })
+
+    def _make_approval(self, operation, status="approved"):
+        normalized = [operation]
+        return self.env["agentic.approval.request"].create({
+            "name": "Mobile execute test",
+            "goal": "Mobile execute test",
+            "status": status,
+            "risk": "medium",
+            "requested_by": "test-suite",
+            "plan_json": json.dumps({"operations": normalized}),
+            "normalized_operations_json": json.dumps(normalized),
+        })
+
+    def _write_operation(self, **payload_overrides):
+        payload = {"ids": [self.partner.id], "values": {"comment": "approved via mobile UI"}}
+        payload.update(payload_overrides)
+        return {"index": 0, "operation": "write", "model": "res.partner", "payload": payload}
+
+    def test_unknown_id_redirects_with_error(self):
+        response = self.controller.mobile_execute_approval(approval_id=999999)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["error"], "Approval request not found.")
+
+    def test_not_approved_redirects_with_error(self):
+        record = self._make_approval(self._write_operation(), status="pending")
+        response = self.controller.mobile_execute_approval(approval_id=record.id)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["approval_reference"], record.approval_reference)
+        self.assertEqual(params["error"], f"{record.approval_reference} must be approved before execution.")
+        self.assertEqual(record.status, "pending")
+
+    def test_approved_executes_writes_record_marks_consumed_and_logs_audit_row(self):
+        record = self._make_approval(self._write_operation())
+        response = self.controller.mobile_execute_approval(approval_id=record.id)
+        _, params = self._redirect_params(response)
+
+        self.assertEqual(params["approval_reference"], record.approval_reference)
+        self.assertIn(record.approval_reference, params["notice"])
+        self.assertEqual(record.status, "consumed")
+        self.assertIn("approved via mobile UI", str(self.partner.comment))
+
+        log = self.env["agentic.request.log"].search([
+            ("endpoint", "=", "/agentic/ui/approvals/execute"),
+        ], limit=1)
+        self.assertTrue(log)
+        self.assertEqual(log.remote_addr, "127.0.0.1")
+        self.assertEqual(log.user_agent, "dispatch-test-agent/1.0")
+        response_payload = json.loads(log.response_json)
+        self.assertEqual(response_payload["approval_reference"], record.approval_reference)
+        self.assertEqual(response_payload["executed_count"], 1)
+
+    def test_execution_plan_error_redirects_with_error_and_leaves_approved(self):
+        record = self._make_approval(self._write_operation(ids="not-a-list"))
+        response = self.controller.mobile_execute_approval(approval_id=record.id)
+        _, params = self._redirect_params(response)
+        self.assertEqual(params["approval_reference"], record.approval_reference)
+        self.assertEqual(params["error"], "invalid_ids: Operation 0 expected integer list field 'ids'.")
+        self.assertEqual(record.status, "approved")
