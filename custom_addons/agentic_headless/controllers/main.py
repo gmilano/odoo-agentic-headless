@@ -7370,6 +7370,9 @@ def approval_request_domain(payload):
     if since_days is not None:
         since = odoo_fields.Datetime.now() - timedelta(days=bounded_days(since_days))
         domain.append(("create_date", ">=", odoo_fields.Datetime.to_string(since)))
+    goal_contains = required_string(payload, "goal_contains")
+    if goal_contains:
+        domain.append(("goal", "ilike", goal_contains))
     return domain
 
 

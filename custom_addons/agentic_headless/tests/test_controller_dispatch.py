@@ -2292,6 +2292,35 @@ class TestApprovalRequestsDispatch(_ControllerDispatchTestCase):
         refs = [item["approval_reference"] for item in body["approval_requests"]]
         self.assertLess(refs.index(high_ref), refs.index(low_ref))
 
+    def test_list_goal_contains_filters_case_insensitively(self):
+        # AH-0207: approval_requests action=list had exact `approval_reference`
+        # lookup but no free-text filter, unlike audit_query's NL search over
+        # the audit trail -- an operator or agent scanning the approval queue
+        # for "that manufacturing plan" had to page through every pending
+        # request by eye. `goal_contains` does a case-insensitive substring
+        # match against `goal`, mirroring the existing `ilike` idiom used
+        # elsewhere in the controller (e.g. nl_search's partner-name match).
+        manufacture_ref = self._create_approval_with_risk("low", "Manufacture a batch of Hardware Gateway Nodes")
+        purchase_ref = self._create_approval_with_risk("low", "Create a purchase order for vendor Acme")
+
+        self._authed_request(body={"action": "list", "goal_contains": "manufacture", "limit": 100})
+        body = self._body(self.controller.approval_requests())
+        refs = [item["approval_reference"] for item in body["approval_requests"]]
+        self.assertIn(manufacture_ref, refs)
+        self.assertNotIn(purchase_ref, refs)
+
+        self._authed_request(body={"action": "list", "goal_contains": "MANUFACTURE", "limit": 100})
+        body = self._body(self.controller.approval_requests())
+        refs = [item["approval_reference"] for item in body["approval_requests"]]
+        self.assertIn(manufacture_ref, refs, "goal_contains must be case-insensitive")
+
+    def test_list_goal_contains_no_match_returns_empty(self):
+        self._create_approval_with_risk("low", "AH-0207 goal_contains no-match control")
+        self._authed_request(body={"action": "list", "goal_contains": "nonexistent-goal-text-xyz", "limit": 100})
+        body = self._body(self.controller.approval_requests())
+        self.assertEqual(body["count"], 0)
+        self.assertEqual(body["approval_requests"], [])
+
     def test_list_excludes_request_targeting_foreign_company_write_unless_scoped(self):
         # AH-0195: agentic.approval.request carries no company_id of its own, so the
         # approval queue used to list every pending plan regardless of which company's

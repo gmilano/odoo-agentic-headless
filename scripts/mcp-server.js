@@ -213,6 +213,12 @@ const TOOLS = [
           description: "Filter for list action",
           default: "pending",
         },
+        goal_contains: {
+          type: "string",
+          description:
+            "For action=list: case-insensitive substring match against the approval's goal text, " +
+            "for finding approvals by what they are trying to do (e.g. 'manufacture' or 'vendor X').",
+        },
         sort: {
           type: "string",
           enum: ["newest", "oldest", "risk"],
@@ -1210,7 +1216,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.66.0",
+        version: "19.0.1.67.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
