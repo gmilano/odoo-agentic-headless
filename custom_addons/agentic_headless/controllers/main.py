@@ -4034,6 +4034,10 @@ class AgenticHeadlessController(http.Controller):
             Sets the subscription to expired.
 
         ``list``:
+            - ``label_contains`` (optional): case-insensitive substring match
+              against each watch's ``label`` (same ``ilike`` idiom as
+              ``approval_requests``' ``goal_contains``), for agents scanning a
+              large watchlist for a specific subscription by name.
             Returns all active watchlist subscriptions with metadata.
 
         ``check``:
@@ -4158,7 +4162,11 @@ class AgenticHeadlessController(http.Controller):
 
         # ── list ──────────────────────────────────────────────────────────────
         if action == "list":
-            active = WL.search([("state", "=", "active")], order="id asc")
+            list_domain = [("state", "=", "active")]
+            label_contains = required_string(payload, "label_contains")
+            if label_contains:
+                list_domain.append(("name", "ilike", label_contains))
+            active = WL.search(list_domain, order="id asc")
             watches = []
             for w in active:
                 watches.append({

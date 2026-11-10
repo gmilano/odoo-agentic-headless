@@ -2507,6 +2507,54 @@ class TestWatchlistDispatch(_ControllerDispatchTestCase):
         ids = [w["watch_id"] for w in body["watches"]]
         self.assertIn(watch_id, ids)
 
+    def test_list_label_contains_filters_case_insensitively(self):
+        # AH-0208: watchlist's `list` action had no free-text filter, the
+        # same exact-match-only limitation `approval_requests` had before
+        # AH-0207 added `goal_contains`. `label_contains` mirrors that
+        # `ilike` idiom against the watch's `name` (label) field.
+        partner = self.env["res.partner"].create({"name": "AH-0208 Label Filter Customer"})
+        self._authed_request(body={
+            "action": "subscribe",
+            "model": "res.partner",
+            "id": partner.id,
+            "label": "Manufacturing escalation watch",
+        })
+        manufacture_id = self._body(self.controller.watchlist())["watch_id"]
+
+        self._authed_request(body={
+            "action": "subscribe",
+            "model": "res.partner",
+            "id": partner.id,
+            "label": "Purchase order watch",
+        })
+        purchase_id = self._body(self.controller.watchlist())["watch_id"]
+
+        self._authed_request(body={"action": "list", "label_contains": "manufactur"})
+        body = self._body(self.controller.watchlist())
+        ids = [w["watch_id"] for w in body["watches"]]
+        self.assertIn(manufacture_id, ids)
+        self.assertNotIn(purchase_id, ids)
+
+        self._authed_request(body={"action": "list", "label_contains": "MANUFACTUR"})
+        body = self._body(self.controller.watchlist())
+        ids = [w["watch_id"] for w in body["watches"]]
+        self.assertIn(manufacture_id, ids, "label_contains must be case-insensitive")
+
+    def test_list_label_contains_no_match_returns_empty(self):
+        partner = self.env["res.partner"].create({"name": "AH-0208 No Match Customer"})
+        self._authed_request(body={
+            "action": "subscribe",
+            "model": "res.partner",
+            "id": partner.id,
+            "label": "AH-0208 label_contains no-match control",
+        })
+        self._body(self.controller.watchlist())
+
+        self._authed_request(body={"action": "list", "label_contains": "nonexistent-label-text-xyz"})
+        body = self._body(self.controller.watchlist())
+        self.assertEqual(body["count"], 0)
+        self.assertEqual(body["watches"], [])
+
     def test_check_reports_unchanged_when_record_untouched_since_subscribe(self):
         partner = self.env["res.partner"].create({"name": "AH-0184 Check Customer"})
         self._authed_request(body={"action": "subscribe", "model": "res.partner", "id": partner.id})

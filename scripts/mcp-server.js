@@ -683,6 +683,11 @@ const TOOLS = [
           description:
             "ISO-8601 timestamp override for check. Overrides per-watch last_checked_at for all watches in this call.",
         },
+        label_contains: {
+          type: "string",
+          description:
+            "Case-insensitive substring match against each watch's label. Optional for 'list', ignored otherwise.",
+        },
       },
       required: ["action"],
     },
@@ -1216,7 +1221,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.67.0",
+        version: "19.0.1.68.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
