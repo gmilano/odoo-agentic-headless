@@ -764,6 +764,14 @@ const TOOLS = [
           description:
             "Instead of from_id, pick the snapshot closest to (now - N days) as the comparison baseline.",
         },
+        company_id: {
+          type: "integer",
+          description:
+            "Restrict the comparison to snapshots captured while scoped to this company. By default, " +
+            "diff_summary compares the two most recent snapshots regardless of which company they were " +
+            "scoped to (a cross-company mismatch is flagged in company_scope_mismatch, not blocked); " +
+            "pass company_id to only consider snapshot history for one specific company.",
+        },
       },
       required: [],
     },
@@ -1146,6 +1154,7 @@ async function callTool(name, args) {
       if (args.to_id !== undefined) body.to_id = args.to_id;
       if (args.from_id !== undefined) body.from_id = args.from_id;
       if (args.from_days_ago !== undefined) body.from_days_ago = args.from_days_ago;
+      if (args.company_id !== undefined) body.company_id = args.company_id;
       return callOdoo("/agentic/v1/diff_summary", body);
     }
 

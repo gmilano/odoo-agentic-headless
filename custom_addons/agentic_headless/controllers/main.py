@@ -1148,6 +1148,34 @@ class AgenticHeadlessController(http.Controller):
                 404,
             )
 
+        # AH-0209: unlike the live comprehension endpoints in
+        # `COMPANY_SCOPED_READ_ENDPOINTS`, diff_summary intentionally does
+        # NOT default-scope to the caller's active company — its whole
+        # purpose is comparing arbitrary points in snapshot history, and two
+        # existing tests (test_mismatched_company_scope_flagged_in_response)
+        # pin that a default call may span companies with the mismatch only
+        # flagged as a caveat. `company_id` here is an opt-in restriction:
+        # only applied when the caller explicitly asks for it, still
+        # validated through the same allowlist/unknown-company checks every
+        # other endpoint uses so a restricted API key cannot read another
+        # company's snapshot history by passing company_id explicitly.
+        company_id_requested = payload.get("company_id") not in (None, "", False)
+        if company_id_requested:
+            company_scope = resolve_company_scope(payload)
+            if company_scope["error"]:
+                return company_scope["error"]
+            scoped_company_id = company_scope["report"]["company_id"]
+            logs = [
+                item for item in logs
+                if (item["payload"].get("company_scope") or {}).get("company_id") == scoped_company_id
+            ]
+            if not logs:
+                return json_error(
+                    "no_snapshot_history_for_company",
+                    f"No successful business_snapshot logs found scoped to company_id {scoped_company_id}.",
+                    404,
+                )
+
         by_id = {item["id"]: item for item in logs}
 
         if to_id:
@@ -1225,6 +1253,10 @@ class AgenticHeadlessController(http.Controller):
                 },
             },
             "company_scope_mismatch": company_scope_mismatch,
+            "company_filter": {
+                "applied": company_id_requested,
+                "company_id": scoped_company_id if company_id_requested else None,
+            },
             "changed_domain_count": len(changes),
             "net_count_delta": net_delta,
             "domain_changes": changes,
@@ -5068,6 +5100,7 @@ COMPANY_SCOPED_READ_ENDPOINTS = [
     "events_stream",
     "watchlist",
     "approval_requests",
+    "diff_summary",
 ]
 """Endpoints that call `resolve_company_scope(payload)` and so accept an
 explicit `company_id` (or `all_companies: true`) to control which company's

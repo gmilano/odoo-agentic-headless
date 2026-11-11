@@ -1986,7 +1986,8 @@ class TestMultiCompanyReadinessDispatch(_ControllerDispatchTestCase):
         self.assertIn("audit_logs", body["read_endpoints_company_scoped"])
         self.assertIn("watchlist", body["read_endpoints_company_scoped"])
         self.assertIn("approval_requests", body["read_endpoints_company_scoped"])
-        self.assertEqual(len(body["read_endpoints_company_scoped"]), 15)
+        self.assertIn("diff_summary", body["read_endpoints_company_scoped"])
+        self.assertEqual(len(body["read_endpoints_company_scoped"]), 16)
 
     def test_single_company_gaps_do_not_claim_endpoints_are_unscoped(self):
         # With only one company, `gaps` should be empty — and even when a
@@ -2838,6 +2839,104 @@ class TestDiffSummaryDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(body["company_scope_mismatch"])
         self.assertFalse(any("mix two different companies" in caveat for caveat in body["caveats"]))
+
+    def test_default_request_reports_company_filter_not_applied(self):
+        # AH-0209: `company_filter` is new -- confirm the default (no
+        # company_id passed) call reports it was not applied, matching the
+        # pinned default behavior of comparing the two most recent snapshots
+        # regardless of company.
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}], [])
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}], [])
+        self._authed_request(body={})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["company_filter"], {"applied": False, "company_id": None})
+
+    def test_company_id_filter_excludes_foreign_company_snapshot(self):
+        # AH-0209: an explicit company_id restricts the snapshot history
+        # diff_summary picks from/to out of, so a foreign-company snapshot
+        # taken in between two same-company snapshots can't quietly become
+        # one side of the comparison.
+        own_company_id = self.env.company.id
+        other_company = self.env["res.company"].create({"name": "AH-0209 DiffSummary Foreign Co"})
+
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}],
+            [],
+            company_id=own_company_id,
+        )
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 99, "available": True}],
+            [],
+            company_id=other_company.id,
+        )
+        to_log = self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 3, "available": True}],
+            [],
+            company_id=own_company_id,
+        )
+
+        self._authed_request(body={"company_id": own_company_id})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["company_filter"], {"applied": True, "company_id": own_company_id})
+        self.assertEqual(body["compared"]["to"]["request_log_id"], to_log.id)
+        self.assertEqual(body["compared"]["to"]["company_id"], own_company_id)
+        self.assertEqual(body["compared"]["from"]["company_id"], own_company_id)
+        self.assertFalse(body["company_scope_mismatch"])
+        self.assertEqual(body["net_count_delta"], 2)
+
+    def test_company_id_filter_leaving_one_snapshot_returns_409(self):
+        # Filtering out the only foreign-company snapshot can legitimately
+        # collapse history down to a single matching snapshot -- same
+        # insufficient_snapshot_history error the unfiltered case uses.
+        own_company_id = self.env.company.id
+        other_company = self.env["res.company"].create({"name": "AH-0209 DiffSummary Foreign Co 2"})
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}],
+            [],
+            company_id=own_company_id,
+        )
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}],
+            [],
+            company_id=other_company.id,
+        )
+        self._authed_request(body={"company_id": own_company_id})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(body["error"]["code"], "insufficient_snapshot_history")
+
+    def test_company_id_filter_with_no_matching_snapshot_returns_404(self):
+        other_company = self.env["res.company"].create({"name": "AH-0209 DiffSummary Foreign Co 3"})
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}],
+            [],
+            company_id=self.env.company.id,
+        )
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}],
+            [],
+            company_id=self.env.company.id,
+        )
+        self._authed_request(body={"company_id": other_company.id})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "no_snapshot_history_for_company")
+
+    def test_unknown_company_id_returns_404(self):
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}], [])
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}], [])
+        self._authed_request(body={"company_id": 999999})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(body["error"]["code"], "unknown_company")
 
 
 @tagged("agentic_headless", "post_install", "-at_install")
