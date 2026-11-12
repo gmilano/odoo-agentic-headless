@@ -300,7 +300,39 @@ async function main() {
       JSON.stringify(pruneAuditLogsBody)
     );
 
-    // 13. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
+    // 13. odoo_switch_company argument-shaping: company_id/all_companies are
+    // only forwarded when defined (`if (args.company_id !== undefined) ...`).
+    // An invalid company_id must reach the route's own validation
+    // (invalid_company_id, 400) -- the same threading proof as #7/#8, through
+    // yet another conditional body builder.
+    const switchCompanyBad = await client.request("tools/call", {
+      name: "odoo_switch_company",
+      arguments: { company_id: -1 },
+    });
+    const switchCompanyBadBody = parseToolCallText(switchCompanyBad);
+    ok(
+      "odoo_switch_company forwards company_id -> invalid_company_id",
+      switchCompanyBadBody?.ok === false && switchCompanyBadBody?.error?.code === "invalid_company_id",
+      JSON.stringify(switchCompanyBadBody)
+    );
+
+    // 14. odoo_agent_digest argument-shaping: period/company_id/all_companies
+    // are each only forwarded when defined (`digestBody` in mcp-server.js).
+    // An invalid company_id must reach resolve_company_scope's own
+    // validation, proving the field is threaded through rather than
+    // silently dropped by the conditional builder.
+    const agentDigestBad = await client.request("tools/call", {
+      name: "odoo_agent_digest",
+      arguments: { period: "week", company_id: -1 },
+    });
+    const agentDigestBadBody = parseToolCallText(agentDigestBad);
+    ok(
+      "odoo_agent_digest forwards company_id -> invalid_company_id",
+      agentDigestBadBody?.ok === false && agentDigestBadBody?.error?.code === "invalid_company_id",
+      JSON.stringify(agentDigestBadBody)
+    );
+
+    // 15. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
       try {
@@ -315,7 +347,7 @@ async function main() {
       JSON.stringify(parseErr)
     );
 
-    // 14. unknown method -> -32601 method not found
+    // 16. unknown method -> -32601 method not found
     const unknownMethod = await client.request("totally/bogus", {});
     ok(
       "unknown method gets a -32601 error",
