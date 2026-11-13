@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# First small step toward AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1 end-to-end
+# (AH-0180/AH-0181/AH-0210 thread): prove a second, disposable database can be
+# created and served by the *same already-running* odoo container, with no
+# custom addon install involved yet. Only `base` is installed on the
+# throwaway DB; `agentic_headless` is never touched by this script.
+#
+# Usage:
+#   scripts/throwaway-db create [name]   # create + init a throwaway DB (default: name is timestamped)
+#   scripts/throwaway-db list            # list databases known to the running Postgres container
+#   scripts/throwaway-db drop <name>     # drop a throwaway DB (refuses odoo_agentic)
+#
+# Safety: `drop` refuses to touch `odoo_agentic`, the main dev database.
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+PROTECTED_DB="odoo_agentic"
+
+usage() {
+  echo "Usage: scripts/throwaway-db {create [name]|list|drop <name>}" >&2
+  exit 1
+}
+
+cmd="${1:-}"
+[ -n "$cmd" ] || usage
+
+case "$cmd" in
+  create)
+    name="${2:-throwaway_$(date +%Y%m%d%H%M%S)}"
+    echo "Creating throwaway DB '$name' (base module only) via the running odoo container..."
+    scripts/dev-compose exec -T odoo odoo -d "$name" --without-demo=all --stop-after-init
+    echo "Created '$name'. Verifying it is served by the running container..."
+    scripts/dev-compose exec -T db psql -U odoo -d postgres -c "SELECT datname FROM pg_database WHERE datname = '$name';"
+    echo "Done. Drop it with: scripts/throwaway-db drop $name"
+    ;;
+  list)
+    scripts/dev-compose exec -T db psql -U odoo -d postgres -c "SELECT datname FROM pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1') ORDER BY datname;"
+    ;;
+  drop)
+    name="${2:-}"
+    [ -n "$name" ] || usage
+    if [ "$name" = "$PROTECTED_DB" ]; then
+      echo "Refusing to drop protected database '$PROTECTED_DB'." >&2
+      exit 1
+    fi
+    echo "Dropping throwaway DB '$name'..."
+    scripts/dev-compose exec -T db psql -U odoo -d postgres -c "DROP DATABASE IF EXISTS \"$name\";"
+    echo "Dropped '$name'."
+    ;;
+  *)
+    usage
+    ;;
+esac
