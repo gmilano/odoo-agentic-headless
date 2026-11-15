@@ -7,12 +7,22 @@ set -euo pipefail
 # custom addon install involved yet. Only `base` is installed on the
 # throwaway DB; `agentic_headless` is never touched by this script.
 #
+# AH-0212 extends this with `install-module`: proves a *non-custom* Odoo
+# module (e.g. `sale`) can be installed into an already-created throwaway DB
+# via this same running container, before ever touching
+# AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1's real target of installing
+# `agentic_headless` itself into a fresh DB. `agentic_headless` is never
+# touched by this script.
+#
 # Usage:
-#   scripts/throwaway-db create [name]   # create + init a throwaway DB (default: name is timestamped)
-#   scripts/throwaway-db list            # list databases known to the running Postgres container
-#   scripts/throwaway-db drop <name>     # drop a throwaway DB (refuses odoo_agentic)
+#   scripts/throwaway-db create [name]              # create + init a throwaway DB (default: name is timestamped)
+#   scripts/throwaway-db list                       # list databases known to the running Postgres container
+#   scripts/throwaway-db install-module <name> <module>  # install a non-custom module into an existing throwaway DB
+#   scripts/throwaway-db drop <name>                # drop a throwaway DB (refuses odoo_agentic)
 #
 # Safety: `drop` refuses to touch `odoo_agentic`, the main dev database.
+# `install-module` refuses to touch `odoo_agentic` and refuses `agentic_headless`
+# as the module argument (this script never installs/exercises the custom addon).
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -20,7 +30,7 @@ cd "$ROOT"
 PROTECTED_DB="odoo_agentic"
 
 usage() {
-  echo "Usage: scripts/throwaway-db {create [name]|list|drop <name>}" >&2
+  echo "Usage: scripts/throwaway-db {create [name]|list|install-module <name> <module>|drop <name>}" >&2
   exit 1
 }
 
@@ -38,6 +48,25 @@ case "$cmd" in
     ;;
   list)
     scripts/dev-compose exec -T db psql -U odoo -d postgres -c "SELECT datname FROM pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1') ORDER BY datname;"
+    ;;
+  install-module)
+    name="${2:-}"
+    module="${3:-}"
+    [ -n "$name" ] || usage
+    [ -n "$module" ] || usage
+    if [ "$name" = "$PROTECTED_DB" ]; then
+      echo "Refusing to install into protected database '$PROTECTED_DB'." >&2
+      exit 1
+    fi
+    if [ "$module" = "agentic_headless" ]; then
+      echo "Refusing to install 'agentic_headless' via this script; it is reserved for AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1's real target, not this throwaway-DB experiment." >&2
+      exit 1
+    fi
+    echo "Installing module '$module' into throwaway DB '$name' via the running odoo container..."
+    scripts/dev-compose exec -T odoo odoo -d "$name" -i "$module" --stop-after-init
+    echo "Verifying '$module' state in '$name'..."
+    scripts/dev-compose exec -T db psql -U odoo -d "$name" -c "SELECT name, state FROM ir_module_module WHERE name = '$module';"
+    echo "Done."
     ;;
   drop)
     name="${2:-}"
