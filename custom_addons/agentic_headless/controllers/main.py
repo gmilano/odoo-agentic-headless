@@ -1159,22 +1159,39 @@ class AgenticHeadlessController(http.Controller):
         # validated through the same allowlist/unknown-company checks every
         # other endpoint uses so a restricted API key cannot read another
         # company's snapshot history by passing company_id explicitly.
-        company_id_requested = payload.get("company_id") not in (None, "", False)
-        if company_id_requested:
+        #
+        # AH-0213: `company_cursor` (minted by /agentic/v1/switch_company)
+        # used to be silently ignored here because this check only looked
+        # at `company_id` — every other endpoint in
+        # `COMPANY_SCOPED_READ_ENDPOINTS` accepts either, but diff_summary's
+        # bespoke opt-in gate predates AH-0179's cursor support and was never
+        # updated. A caller that minted a cursor for one company and reused
+        # it on diff_summary got the unscoped, cross-company default instead
+        # of the restriction it asked for.
+        company_scope_requested = (
+            payload.get("company_id") not in (None, "", False)
+            or payload.get("company_cursor") not in (None, "", False)
+        )
+        scoped_company_id = None
+        if company_scope_requested:
             company_scope = resolve_company_scope(payload)
             if company_scope["error"]:
                 return company_scope["error"]
             scoped_company_id = company_scope["report"]["company_id"]
-            logs = [
-                item for item in logs
-                if (item["payload"].get("company_scope") or {}).get("company_id") == scoped_company_id
-            ]
-            if not logs:
-                return json_error(
-                    "no_snapshot_history_for_company",
-                    f"No successful business_snapshot logs found scoped to company_id {scoped_company_id}.",
-                    404,
-                )
+            # A cursor minted with all_companies: true resolves to
+            # company_id None, which means "no restriction" here too — only
+            # filter when a specific company was actually resolved.
+            if scoped_company_id is not None:
+                logs = [
+                    item for item in logs
+                    if (item["payload"].get("company_scope") or {}).get("company_id") == scoped_company_id
+                ]
+                if not logs:
+                    return json_error(
+                        "no_snapshot_history_for_company",
+                        f"No successful business_snapshot logs found scoped to company_id {scoped_company_id}.",
+                        404,
+                    )
 
         by_id = {item["id"]: item for item in logs}
 
@@ -1254,8 +1271,8 @@ class AgenticHeadlessController(http.Controller):
             },
             "company_scope_mismatch": company_scope_mismatch,
             "company_filter": {
-                "applied": company_id_requested,
-                "company_id": scoped_company_id if company_id_requested else None,
+                "applied": scoped_company_id is not None,
+                "company_id": scoped_company_id,
             },
             "changed_domain_count": len(changes),
             "net_count_delta": net_delta,

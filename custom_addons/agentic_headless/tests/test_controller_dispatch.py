@@ -2938,6 +2938,86 @@ class TestDiffSummaryDispatch(_ControllerDispatchTestCase):
         self.assertEqual(response.status_code, 404)
         self.assertEqual(body["error"]["code"], "unknown_company")
 
+    def test_company_cursor_filter_excludes_foreign_company_snapshot(self):
+        # AH-0213: company_cursor used to be silently ignored by diff_summary
+        # (only company_id triggered the opt-in scope check), unlike every
+        # other endpoint in COMPANY_SCOPED_READ_ENDPOINTS. Mint a cursor for
+        # the caller's own company via switch_company and confirm it now
+        # restricts snapshot history the same way an explicit company_id does.
+        own_company_id = self.env.company.id
+        other_company = self.env["res.company"].create({"name": "AH-0213 DiffSummary Cursor Foreign Co"})
+
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}],
+            [],
+            company_id=own_company_id,
+        )
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 99, "available": True}],
+            [],
+            company_id=other_company.id,
+        )
+        to_log = self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 3, "available": True}],
+            [],
+            company_id=own_company_id,
+        )
+
+        self._authed_request(body={"company_id": own_company_id})
+        mint_response = self._body(self.controller.switch_company())
+        cursor = mint_response["cursor"]
+
+        self._authed_request(body={"company_cursor": cursor})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["company_filter"], {"applied": True, "company_id": own_company_id})
+        self.assertEqual(body["compared"]["to"]["request_log_id"], to_log.id)
+        self.assertEqual(body["compared"]["to"]["company_id"], own_company_id)
+        self.assertEqual(body["compared"]["from"]["company_id"], own_company_id)
+        self.assertFalse(body["company_scope_mismatch"])
+
+    def test_all_companies_cursor_does_not_filter(self):
+        # A cursor minted with all_companies: true resolves to company_id
+        # None -- the same "no restriction" outcome as the unscoped default,
+        # not a filter matching only company_id=None snapshots.
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}],
+            [],
+            company_id=1,
+        )
+        self._seed_snapshot_log(
+            [{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}],
+            [],
+            company_id=2,
+        )
+
+        self._authed_request(body={"all_companies": True})
+        mint_response = self._body(self.controller.switch_company())
+        cursor = mint_response["cursor"]
+
+        self._authed_request(body={"company_cursor": cursor})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["company_filter"], {"applied": False, "company_id": None})
+
+    def test_company_cursor_and_company_id_together_is_ambiguous(self):
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 1, "available": True}], [])
+        self._seed_snapshot_log([{"domain": "CRM", "model": "crm.lead", "count": 2, "available": True}], [])
+
+        self._authed_request(body={"company_id": self.env.company.id})
+        mint_response = self._body(self.controller.switch_company())
+        cursor = mint_response["cursor"]
+
+        self._authed_request(body={"company_cursor": cursor, "company_id": self.env.company.id})
+        response = self.controller.diff_summary()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "ambiguous_company_scope")
+
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestActionPlanDispatch(_ControllerDispatchTestCase):
