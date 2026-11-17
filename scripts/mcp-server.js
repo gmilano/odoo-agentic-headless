@@ -387,6 +387,11 @@ const TOOLS = [
           type: "boolean",
           description: "Return events across every company instead of scoping to one.",
         },
+        company_cursor: {
+          type: "string",
+          description:
+            "A cursor minted by odoo_switch_company; resolves to the company scope it was minted with, without repeating company_id. Mutually exclusive with company_id.",
+        },
       },
     },
   },
@@ -414,6 +419,11 @@ const TOOLS = [
           description:
             "Set true to disable company scoping and count records/events across every company (diagnostic escape hatch; default is scoped to the active company).",
           default: false,
+        },
+        company_cursor: {
+          type: "string",
+          description:
+            "A cursor minted by odoo_switch_company; resolves to the company scope it was minted with, without repeating company_id. Mutually exclusive with company_id.",
         },
       },
     },
@@ -443,6 +453,11 @@ const TOOLS = [
           description:
             "Set true to disable company scoping and aggregate digest metrics across every company (diagnostic escape hatch; default is scoped to the active company).",
           default: false,
+        },
+        company_cursor: {
+          type: "string",
+          description:
+            "A cursor minted by odoo_switch_company; resolves to the company scope it was minted with, without repeating company_id. Mutually exclusive with company_id.",
         },
       },
     },
@@ -732,6 +747,11 @@ const TOOLS = [
             "Set true to disable company scoping and count records across every company (diagnostic escape hatch; default is scoped to the active company).",
           default: false,
         },
+        company_cursor: {
+          type: "string",
+          description:
+            "A cursor minted by odoo_switch_company; resolves to the company scope it was minted with, without repeating company_id. Mutually exclusive with company_id.",
+        },
       },
       required: [],
     },
@@ -894,9 +914,10 @@ const TOOLS = [
       "requested it. Validates the target company against AGENTIC_HEADLESS_COMPANY_ALLOWLIST the same way " +
       "resolve_company_scope validates an explicit company_id, so the cursor can never grant more access. " +
       "Echo the returned cursor back as 'company_cursor' in the arguments of any company-scoped tool " +
-      "(business_snapshot, business_events, business_cockpit, audit_query, agent_context, agent_digest, " +
-      "nl_search, entity_summary, batch_entity_summary, context_primer, entity_timeline) instead of " +
-      "repeating company_id on every call. No side effects.",
+      "(business_snapshot, business_events, business_cockpit, audit_logs, audit_query, agent_context, " +
+      "agent_digest, nl_search, entity_summary, batch_entity_summary, context_primer, entity_timeline, " +
+      "events_poll, watchlist, approval_requests, diff_summary) instead of repeating company_id on every " +
+      "call. No side effects.",
     inputSchema: {
       type: "object",
       properties: {
@@ -987,12 +1008,13 @@ async function callOdooGet(path) {
 
 // Fetch the SSE stream endpoint (single-poll, no sleep) and parse events from it.
 // Returns { ok, events, next_since, connected_at, raw_event_count }.
-async function callOdooEventsStream(since, domains, companyId, allCompanies) {
+async function callOdooEventsStream(since, domains, companyId, allCompanies, companyCursor) {
   const params = new URLSearchParams({ max_polls: "1" });
   if (since) params.set("since", since);
   if (domains) params.set("domains", domains);
   if (companyId !== undefined && companyId !== null) params.set("company_id", String(companyId));
   if (allCompanies !== undefined && allCompanies !== null) params.set("all_companies", String(allCompanies));
+  if (companyCursor !== undefined && companyCursor !== null) params.set("company_cursor", String(companyCursor));
   const url = `${ODOO_BASE_URL}/agentic/v1/events/stream?${params}`;
   let text;
   try {
@@ -1106,13 +1128,20 @@ async function callTool(name, args) {
       return callOdoo("/agentic/v1/audit_query", args);
 
     case "odoo_events_poll":
-      return callOdooEventsStream(args.since, args.domains, args.company_id, args.all_companies);
+      return callOdooEventsStream(
+        args.since,
+        args.domains,
+        args.company_id,
+        args.all_companies,
+        args.company_cursor,
+      );
 
     case "odoo_agent_context": {
       const contextBody = {};
       if (args.since) contextBody.since = args.since;
       if (args.company_id !== undefined) contextBody.company_id = args.company_id;
       if (args.all_companies !== undefined) contextBody.all_companies = args.all_companies;
+      if (args.company_cursor !== undefined) contextBody.company_cursor = args.company_cursor;
       return callOdoo("/agentic/v1/agent_context", contextBody);
     }
 
@@ -1121,6 +1150,7 @@ async function callTool(name, args) {
       if (args.period) digestBody.period = args.period;
       if (args.company_id !== undefined) digestBody.company_id = args.company_id;
       if (args.all_companies !== undefined) digestBody.all_companies = args.all_companies;
+      if (args.company_cursor !== undefined) digestBody.company_cursor = args.company_cursor;
       return callOdoo("/agentic/v1/agent_digest", digestBody);
     }
 
@@ -1146,6 +1176,7 @@ async function callTool(name, args) {
       if (args.max_approvals !== undefined) body.max_approvals = args.max_approvals;
       if (args.company_id !== undefined) body.company_id = args.company_id;
       if (args.all_companies !== undefined) body.all_companies = args.all_companies;
+      if (args.company_cursor !== undefined) body.company_cursor = args.company_cursor;
       return callOdoo("/agentic/v1/context_primer", body);
     }
 
@@ -1155,6 +1186,7 @@ async function callTool(name, args) {
       if (args.from_id !== undefined) body.from_id = args.from_id;
       if (args.from_days_ago !== undefined) body.from_days_ago = args.from_days_ago;
       if (args.company_id !== undefined) body.company_id = args.company_id;
+      if (args.company_cursor !== undefined) body.company_cursor = args.company_cursor;
       return callOdoo("/agentic/v1/diff_summary", body);
     }
 
@@ -1230,7 +1262,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.68.0",
+        version: "19.0.1.69.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });
