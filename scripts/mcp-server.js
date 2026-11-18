@@ -1031,6 +1031,22 @@ async function callOdooEventsStream(since, domains, companyId, allCompanies, com
     return { ok: false, error: String(err) };
   }
 
+  // The route returns a plain route-level JSON error (not an SSE stream) when
+  // auth fails or resolve_company_scope() rejects the request before the
+  // generator starts (e.g. a malformed `company_cursor`) -- that body has no
+  // "event: "/"data: " SSE framing at all. Without this check the parser
+  // below silently finds zero events and reports a hollow ok:true success
+  // instead of forwarding the real error (e.g. invalid_company_cursor).
+  if (!text.includes("event: ")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && parsed.ok === false) return parsed;
+    } catch {
+      // Not JSON either -- fall through to the SSE parser below, which will
+      // simply find no events.
+    }
+  }
+
   // Parse SSE text: each event block is separated by blank lines.
   const events = [];
   let nextSince = null;
@@ -1262,7 +1278,7 @@ async function handleMessage(msg) {
       capabilities: { tools: {} },
       serverInfo: {
         name: "odoo-agentic-headless",
-        version: "19.0.1.69.0",
+        version: "19.0.1.70.0",
         description: "Odoo Agentic Headless API — GEAI-native ERP tools",
       },
     });

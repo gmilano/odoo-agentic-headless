@@ -332,7 +332,87 @@ async function main() {
       JSON.stringify(agentDigestBadBody)
     );
 
-    // 15. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
+    // 15. AH-0214 fixed 5 tools (odoo_agent_context, odoo_agent_digest,
+    // odoo_context_primer, odoo_diff_summary, odoo_events_poll) that used to
+    // silently drop an echoed company_cursor instead of forwarding it. That
+    // fix was only verified by hand (manual curl + stdio smoke test per the
+    // BACKLOG.md AH-0214 note) -- no automated regression test asserts the
+    // threading, so a future conditional-body-builder edit could silently
+    // reintroduce the drop. A bogus (unparseable) company_cursor must reach
+    // resolve_company_scope's own verify_company_cursor() check and come
+    // back as invalid_company_cursor -- that only happens if the argument
+    // actually left the MCP layer; before AH-0214 it would have been
+    // dropped and the call would have round-tripped ok:true instead.
+    for (const toolName of ["odoo_agent_context", "odoo_context_primer", "odoo_diff_summary"]) {
+      const bogusCursor = await client.request("tools/call", {
+        name: toolName,
+        arguments: { company_cursor: "not-a-real-cursor" },
+      });
+      const bogusCursorBody = parseToolCallText(bogusCursor);
+      ok(
+        `${toolName} forwards company_cursor -> invalid_company_cursor`,
+        bogusCursorBody?.ok === false && bogusCursorBody?.error?.code === "invalid_company_cursor",
+        JSON.stringify(bogusCursorBody)
+      );
+    }
+    const bogusCursorDigest = await client.request("tools/call", {
+      name: "odoo_agent_digest",
+      arguments: { period: "week", company_cursor: "not-a-real-cursor" },
+    });
+    const bogusCursorDigestBody = parseToolCallText(bogusCursorDigest);
+    ok(
+      "odoo_agent_digest forwards company_cursor -> invalid_company_cursor",
+      bogusCursorDigestBody?.ok === false &&
+        bogusCursorDigestBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(bogusCursorDigestBody)
+    );
+
+    // 16. odoo_events_poll had zero coverage in this file at all (it's the
+    // one tool that goes through callOdooEventsStream's positional-args
+    // helper, not callOdoo's plain JSON body passthrough). A valid
+    // company_cursor, minted end-to-end via odoo_switch_company the way a
+    // real agent would, must resolve to the same company server-side and
+    // surface it on the "connected" SSE event's company_scope -- the same
+    // round trip AH-0214's note describes doing by hand.
+    const mintedCursor = await client.request("tools/call", {
+      name: "odoo_switch_company",
+      arguments: { company_id: 1 },
+    });
+    const mintedCursorBody = parseToolCallText(mintedCursor);
+    ok(
+      "odoo_switch_company mints a cursor for company_id 1",
+      mintedCursorBody?.ok === true && typeof mintedCursorBody?.cursor === "string",
+      JSON.stringify(mintedCursorBody)
+    );
+    if (mintedCursorBody?.cursor) {
+      const eventsPollWithCursor = await client.request("tools/call", {
+        name: "odoo_events_poll",
+        arguments: { max_polls: 1, company_cursor: mintedCursorBody.cursor },
+      });
+      const eventsPollBody = parseToolCallText(eventsPollWithCursor);
+      ok(
+        "odoo_events_poll forwards company_cursor -> scoped company_scope",
+        eventsPollBody?.ok === true &&
+          eventsPollBody?.company_scope?.scoped === true &&
+          eventsPollBody?.company_scope?.company_id === 1,
+        JSON.stringify(eventsPollBody)
+      );
+    } else {
+      ok("odoo_events_poll forwards company_cursor -> scoped company_scope", false, "no cursor minted");
+    }
+    const eventsPollBadCursor = await client.request("tools/call", {
+      name: "odoo_events_poll",
+      arguments: { max_polls: 1, company_cursor: "not-a-real-cursor" },
+    });
+    const eventsPollBadCursorBody = parseToolCallText(eventsPollBadCursor);
+    ok(
+      "odoo_events_poll surfaces invalid_company_cursor instead of a hollow ok:true",
+      eventsPollBadCursorBody?.ok === false &&
+        eventsPollBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(eventsPollBadCursorBody)
+    );
+
+    // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
       try {
@@ -347,7 +427,7 @@ async function main() {
       JSON.stringify(parseErr)
     );
 
-    // 16. unknown method -> -32601 method not found
+    // 18. unknown method -> -32601 method not found
     const unknownMethod = await client.request("totally/bogus", {});
     ok(
       "unknown method gets a -32601 error",
