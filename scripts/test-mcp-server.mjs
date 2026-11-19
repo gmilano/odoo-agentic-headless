@@ -412,6 +412,54 @@ async function main() {
       JSON.stringify(eventsPollBadCursorBody)
     );
 
+    // 16b. odoo_audit_logs, odoo_watchlist and odoo_approval_requests are
+    // also on COMPANY_SCOPED_READ_ENDPOINTS server-side (main.py), and
+    // odoo_switch_company's tool description was corrected under AH-0214 to
+    // name all 16 scoped tools including these three -- but unlike the 5
+    // tools AH-0214 fixed, these three forward `args`/`...rest` straight
+    // through to callOdoo() rather than building the body field-by-field, so
+    // they never had the "drop company_cursor" bug. They also never got an
+    // automated regression test proving the passthrough actually reaches
+    // resolve_company_scope(), leaving the same blind spot AH-0215's note
+    // flagged for the other tools before its fix. odoo_watchlist needs
+    // action="check" (the one watchlist action besides "subscribe" that
+    // calls resolve_company_scope(); "list" does not).
+    const auditLogsBadCursor = await client.request("tools/call", {
+      name: "odoo_audit_logs",
+      arguments: { company_cursor: "not-a-real-cursor" },
+    });
+    const auditLogsBadCursorBody = parseToolCallText(auditLogsBadCursor);
+    ok(
+      "odoo_audit_logs forwards company_cursor -> invalid_company_cursor",
+      auditLogsBadCursorBody?.ok === false &&
+        auditLogsBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(auditLogsBadCursorBody)
+    );
+
+    const approvalRequestsBadCursor = await client.request("tools/call", {
+      name: "odoo_approval_requests",
+      arguments: { company_cursor: "not-a-real-cursor" },
+    });
+    const approvalRequestsBadCursorBody = parseToolCallText(approvalRequestsBadCursor);
+    ok(
+      "odoo_approval_requests forwards company_cursor -> invalid_company_cursor",
+      approvalRequestsBadCursorBody?.ok === false &&
+        approvalRequestsBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(approvalRequestsBadCursorBody)
+    );
+
+    const watchlistBadCursor = await client.request("tools/call", {
+      name: "odoo_watchlist",
+      arguments: { action: "check", company_cursor: "not-a-real-cursor" },
+    });
+    const watchlistBadCursorBody = parseToolCallText(watchlistBadCursor);
+    ok(
+      "odoo_watchlist forwards company_cursor -> invalid_company_cursor",
+      watchlistBadCursorBody?.ok === false &&
+        watchlistBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(watchlistBadCursorBody)
+    );
+
     // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
