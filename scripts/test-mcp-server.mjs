@@ -460,6 +460,117 @@ async function main() {
       JSON.stringify(watchlistBadCursorBody)
     );
 
+    // 16c. The remaining COMPANY_SCOPED_READ_ENDPOINTS-backed tools AH-0216's
+    // follow-up named as the next target: odoo_business_snapshot,
+    // odoo_business_events, odoo_business_cockpit, odoo_audit_query,
+    // odoo_nl_search, odoo_entity_summary, odoo_entity_timeline and
+    // odoo_batch_entity_summary all forward `args`/`...rest` straight through
+    // to callOdoo() (same passthrough shape as the three tools 16b covered),
+    // so none of them can have AH-0214's "drop company_cursor" bug — but like
+    // those three, they never got an automated proof that the passthrough
+    // actually reaches resolve_company_scope(). audit_query/nl_search/
+    // entity_summary/entity_timeline/batch_entity_summary each validate a
+    // required field (query/model+id/entities) *before* calling
+    // resolve_company_scope() in controllers/main.py, so the bogus cursor
+    // must be paired with a minimal valid payload or the route would 400 on
+    // the missing field first, never reaching the cursor check this test is
+    // trying to prove.
+    const businessSnapshotBadCursor = await client.request("tools/call", {
+      name: "odoo_business_snapshot",
+      arguments: { company_cursor: "not-a-real-cursor" },
+    });
+    const businessSnapshotBadCursorBody = parseToolCallText(businessSnapshotBadCursor);
+    ok(
+      "odoo_business_snapshot forwards company_cursor -> invalid_company_cursor",
+      businessSnapshotBadCursorBody?.ok === false &&
+        businessSnapshotBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(businessSnapshotBadCursorBody)
+    );
+
+    const businessEventsBadCursor = await client.request("tools/call", {
+      name: "odoo_business_events",
+      arguments: { company_cursor: "not-a-real-cursor" },
+    });
+    const businessEventsBadCursorBody = parseToolCallText(businessEventsBadCursor);
+    ok(
+      "odoo_business_events forwards company_cursor -> invalid_company_cursor",
+      businessEventsBadCursorBody?.ok === false &&
+        businessEventsBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(businessEventsBadCursorBody)
+    );
+
+    const businessCockpitBadCursor = await client.request("tools/call", {
+      name: "odoo_business_cockpit",
+      arguments: { company_cursor: "not-a-real-cursor" },
+    });
+    const businessCockpitBadCursorBody = parseToolCallText(businessCockpitBadCursor);
+    ok(
+      "odoo_business_cockpit forwards company_cursor -> invalid_company_cursor",
+      businessCockpitBadCursorBody?.ok === false &&
+        businessCockpitBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(businessCockpitBadCursorBody)
+    );
+
+    const auditQueryBadCursor = await client.request("tools/call", {
+      name: "odoo_audit_query",
+      arguments: { query: "today", company_cursor: "not-a-real-cursor" },
+    });
+    const auditQueryBadCursorBody = parseToolCallText(auditQueryBadCursor);
+    ok(
+      "odoo_audit_query forwards company_cursor -> invalid_company_cursor",
+      auditQueryBadCursorBody?.ok === false &&
+        auditQueryBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(auditQueryBadCursorBody)
+    );
+
+    const nlSearchBadCursor = await client.request("tools/call", {
+      name: "odoo_nl_search",
+      arguments: { query: "customers", company_cursor: "not-a-real-cursor" },
+    });
+    const nlSearchBadCursorBody = parseToolCallText(nlSearchBadCursor);
+    ok(
+      "odoo_nl_search forwards company_cursor -> invalid_company_cursor",
+      nlSearchBadCursorBody?.ok === false &&
+        nlSearchBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(nlSearchBadCursorBody)
+    );
+
+    const entitySummaryBadCursor = await client.request("tools/call", {
+      name: "odoo_entity_summary",
+      arguments: { model: "customer", id: 1, company_cursor: "not-a-real-cursor" },
+    });
+    const entitySummaryBadCursorBody = parseToolCallText(entitySummaryBadCursor);
+    ok(
+      "odoo_entity_summary forwards company_cursor -> invalid_company_cursor",
+      entitySummaryBadCursorBody?.ok === false &&
+        entitySummaryBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(entitySummaryBadCursorBody)
+    );
+
+    const entityTimelineBadCursor = await client.request("tools/call", {
+      name: "odoo_entity_timeline",
+      arguments: { model: "customer", id: 1, company_cursor: "not-a-real-cursor" },
+    });
+    const entityTimelineBadCursorBody = parseToolCallText(entityTimelineBadCursor);
+    ok(
+      "odoo_entity_timeline forwards company_cursor -> invalid_company_cursor",
+      entityTimelineBadCursorBody?.ok === false &&
+        entityTimelineBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(entityTimelineBadCursorBody)
+    );
+
+    const batchEntitySummaryBadCursor = await client.request("tools/call", {
+      name: "odoo_batch_entity_summary",
+      arguments: { entities: [{ model: "customer", id: 1 }], company_cursor: "not-a-real-cursor" },
+    });
+    const batchEntitySummaryBadCursorBody = parseToolCallText(batchEntitySummaryBadCursor);
+    ok(
+      "odoo_batch_entity_summary forwards company_cursor -> invalid_company_cursor",
+      batchEntitySummaryBadCursorBody?.ok === false &&
+        batchEntitySummaryBadCursorBody?.error?.code === "invalid_company_cursor",
+      JSON.stringify(batchEntitySummaryBadCursorBody)
+    );
+
     // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
