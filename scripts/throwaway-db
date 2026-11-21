@@ -11,18 +11,31 @@ set -euo pipefail
 # module (e.g. `sale`) can be installed into an already-created throwaway DB
 # via this same running container, before ever touching
 # AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1's real target of installing
-# `agentic_headless` itself into a fresh DB. `agentic_headless` is never
-# touched by this script.
+# `agentic_headless` itself into a fresh DB. `install-module` never touches
+# `agentic_headless`.
+#
+# AH-0218 takes that real next step: `install-agentic-headless` installs the
+# custom addon itself into an existing throwaway DB (never `odoo_agentic`),
+# proving the module's manifest/dependency chain installs cleanly on a brand
+# new database without ever risking the main dev DB that `module_gap_check`
+# (AH-0128/etc.) relies on keeping `mrp`/`purchase`/`hr` uninstalled. This is
+# a CLI-level installability proof only -- it does not exercise
+# AGENTIC_HEADLESS_ALLOW_MODULE_INSTALL=1 itself, which only gates the
+# *HTTP* `module_install` endpoint's `button_immediate_install()` call on
+# whichever DB the live `odoo` container is currently bound to, not `odoo -i`
+# CLI installs against an arbitrary throwaway DB.
 #
 # Usage:
 #   scripts/throwaway-db create [name]              # create + init a throwaway DB (default: name is timestamped)
 #   scripts/throwaway-db list                       # list databases known to the running Postgres container
 #   scripts/throwaway-db install-module <name> <module>  # install a non-custom module into an existing throwaway DB
+#   scripts/throwaway-db install-agentic-headless <name> # install the custom addon into an existing throwaway DB
 #   scripts/throwaway-db drop <name>                # drop a throwaway DB (refuses odoo_agentic)
 #
 # Safety: `drop` refuses to touch `odoo_agentic`, the main dev database.
 # `install-module` refuses to touch `odoo_agentic` and refuses `agentic_headless`
-# as the module argument (this script never installs/exercises the custom addon).
+# as the module argument. `install-agentic-headless` refuses to touch
+# `odoo_agentic` too.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -30,7 +43,7 @@ cd "$ROOT"
 PROTECTED_DB="odoo_agentic"
 
 usage() {
-  echo "Usage: scripts/throwaway-db {create [name]|list|install-module <name> <module>|drop <name>}" >&2
+  echo "Usage: scripts/throwaway-db {create [name]|list|install-module <name> <module>|install-agentic-headless <name>|drop <name>}" >&2
   exit 1
 }
 
@@ -66,6 +79,21 @@ case "$cmd" in
     scripts/dev-compose exec -T odoo odoo -d "$name" -i "$module" --stop-after-init
     echo "Verifying '$module' state in '$name'..."
     scripts/dev-compose exec -T db psql -U odoo -d "$name" -c "SELECT name, state FROM ir_module_module WHERE name = '$module';"
+    echo "Done."
+    ;;
+  install-agentic-headless)
+    name="${2:-}"
+    [ -n "$name" ] || usage
+    if [ "$name" = "$PROTECTED_DB" ]; then
+      echo "Refusing to install into protected database '$PROTECTED_DB'." >&2
+      exit 1
+    fi
+    echo "Installing 'agentic_headless' into throwaway DB '$name' via the running odoo container..."
+    scripts/dev-compose exec -T odoo odoo -d "$name" -i agentic_headless --stop-after-init
+    echo "Verifying 'agentic_headless' state in '$name'..."
+    scripts/dev-compose exec -T db psql -U odoo -d "$name" -c "SELECT name, state FROM ir_module_module WHERE name = 'agentic_headless';"
+    echo "Verifying custom addon tables were created in '$name'..."
+    scripts/dev-compose exec -T db psql -U odoo -d "$name" -c "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('agentic_request_log', 'agentic_approval_request', 'agentic_watchlist') ORDER BY table_name;"
     echo "Done."
     ;;
   drop)
