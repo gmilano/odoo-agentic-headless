@@ -990,6 +990,28 @@ class TestBusinessSnapshotDispatch(_ControllerDispatchTestCase):
         sample_names = [row.get("name") for row in crm_surface["sample"]]
         self.assertIn("AH0167 Foreign Snapshot Lead", sample_names)
 
+    def test_malformed_company_cursor_returns_400(self):
+        # Every endpoint in `COMPANY_SCOPED_READ_ENDPOINTS` resolves scope via
+        # `resolve_company_scope()`, which has accepted `company_cursor` since
+        # AH-0179. The MCP dispatch suite (`scripts/test-mcp-server.mjs`,
+        # AH-0214/AH-0215/AH-0216/AH-0217) proved live, over HTTP, that a
+        # bogus cursor on each of the 16 scoped tools surfaces
+        # `invalid_company_cursor` rather than a hollow success. But none of
+        # the native Python `TransactionCase` dispatch classes for those same
+        # 16 endpoints exercised a malformed cursor string directly at the
+        # bound-route level — `TestSwitchCompanyDispatch` only covers a
+        # well-formed cursor replayed with the wrong bearer token (still
+        # `invalid_company_cursor`, but via signature mismatch, not base64/
+        # format corruption), and `TestDiffSummaryDispatch` only covers
+        # well-formed cursors. This closes that specific native-coverage gap
+        # for `business_snapshot`, the first and simplest endpoint on the
+        # list (no required fields beyond auth).
+        self._authed_request(body={"company_cursor": "not-a-real-cursor"})
+        response = self.controller.business_snapshot()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_company_cursor")
+
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestBusinessEventsDispatch(_ControllerDispatchTestCase):
