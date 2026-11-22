@@ -8,7 +8,10 @@
 // rewrite, the per-tool "only forward defined fields" body builders) had zero
 // runtime coverage — the AH-0184-0189 dispatch-coverage thread closed every
 // Python controller route but explicitly flagged this gap as still open
-// (BACKLOG.md daily notes 2026-10-18/19).
+// (BACKLOG.md daily notes 2026-10-18/19). AH-0219 closed the last two tools
+// that had zero coverage in this file (odoo_permission_profiles,
+// odoo_risk_classification) found by diffing the 29 tools/list entries
+// against the ones actually exercised below.
 //
 // This spawns the real server as a child process (exactly how an MCP client
 // talks to it: newline-delimited JSON-RPC over stdin/stdout) against the
@@ -569,6 +572,45 @@ async function main() {
       batchEntitySummaryBadCursorBody?.ok === false &&
         batchEntitySummaryBadCursorBody?.error?.code === "invalid_company_cursor",
       JSON.stringify(batchEntitySummaryBadCursorBody)
+    );
+
+    // 19. odoo_permission_profiles and odoo_risk_classification had zero
+    // dispatch-level coverage in this file: every other tool got exercised at
+    // least once across sections 5-16c, but these two were never called here
+    // at all (only covered indirectly, at the Python TransactionCase level,
+    // via test_permission_profiles.py/test_risk_classifier.py — no proof the
+    // MCP stdio layer's dispatch/argument-shaping for them actually works).
+    // Both are pure/read-only (no company scoping, no writes), making them
+    // safe argument-free/single-call additions.
+    const permissionProfiles = await client.request("tools/call", {
+      name: "odoo_permission_profiles",
+      arguments: {},
+    });
+    const permissionProfilesBody = parseToolCallText(permissionProfiles);
+    ok(
+      "odoo_permission_profiles round-trips to a real ok:true response",
+      permissionProfilesBody?.ok === true &&
+        typeof permissionProfilesBody?.active_profile?.name === "string",
+      JSON.stringify(permissionProfilesBody)
+    );
+
+    // odoo_risk_classification argument-shaping: `args` (the whole arguments
+    // object, including `operations`) is forwarded verbatim to callOdoo() —
+    // a destructive write on a financial model must classify as high risk,
+    // financial=true, destructive=true, proving `operations` actually
+    // reached classify_operations_risk() rather than being dropped.
+    const riskClassification = await client.request("tools/call", {
+      name: "odoo_risk_classification",
+      arguments: { operations: [{ operation: "unlink", model: "account.move" }] },
+    });
+    const riskClassificationBody = parseToolCallText(riskClassification);
+    ok(
+      "odoo_risk_classification forwards operations -> high/financial/destructive",
+      riskClassificationBody?.ok === true &&
+        riskClassificationBody?.classification?.risk === "high" &&
+        riskClassificationBody?.classification?.financial === true &&
+        riskClassificationBody?.classification?.destructive === true,
+      JSON.stringify(riskClassificationBody)
     );
 
     // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
