@@ -613,6 +613,28 @@ async function main() {
       JSON.stringify(riskClassificationBody)
     );
 
+    // 16d. AH-0219's own follow-up named 4 remaining zero-MCP-coverage tools
+    // after closing odoo_permission_profiles/odoo_risk_classification:
+    // odoo_action_plan, odoo_execute_plan, odoo_multi_company_readiness,
+    // odoo_okf_bundle. odoo_multi_company_readiness is the safest of the
+    // four to close next — argument-free (inputSchema has no properties),
+    // read-only diagnostic, no company scoping/cursor branching and no
+    // write path, same shape as odoo_permission_profiles above. Assert on a
+    // real field beyond ok:true to prove the response actually reached the
+    // Python handler and was not just an empty envelope.
+    const multiCompanyReadiness = await client.request("tools/call", {
+      name: "odoo_multi_company_readiness",
+      arguments: {},
+    });
+    const multiCompanyReadinessBody = parseToolCallText(multiCompanyReadiness);
+    ok(
+      "odoo_multi_company_readiness round-trips to a real ok:true response",
+      multiCompanyReadinessBody?.ok === true &&
+        typeof multiCompanyReadinessBody?.companies?.count === "number" &&
+        Array.isArray(multiCompanyReadinessBody?.gaps),
+      JSON.stringify(multiCompanyReadinessBody)
+    );
+
     // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
