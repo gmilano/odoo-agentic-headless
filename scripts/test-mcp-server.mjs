@@ -635,6 +635,31 @@ async function main() {
       JSON.stringify(multiCompanyReadinessBody)
     );
 
+    // 16e. AH-0222 closes odoo_action_plan, the next-safest of the 3
+    // remaining zero-MCP-coverage tools AH-0221 named (odoo_action_plan,
+    // odoo_execute_plan, odoo_okf_bundle). odoo_action_plan is read-only
+    // (`executes: false` always) and forwards `args` verbatim to
+    // /agentic/v1/action_plan, with only `goal` required. Assert on
+    // real plan fields (echoed goal, resolved intent/title, risk
+    // classification) rather than just ok:true, to prove the dispatch
+    // reached select_action_plan_template()/classify_operations_risk()
+    // rather than returning an empty envelope.
+    const actionPlan = await client.request("tools/call", {
+      name: "odoo_action_plan",
+      arguments: { goal: "Follow up on overdue invoices" },
+    });
+    const actionPlanBody = parseToolCallText(actionPlan);
+    ok(
+      "odoo_action_plan forwards goal -> resolved plan with risk classification",
+      actionPlanBody?.ok === true &&
+        actionPlanBody?.executes === false &&
+        actionPlanBody?.goal === "Follow up on overdue invoices" &&
+        typeof actionPlanBody?.plan?.intent === "string" &&
+        typeof actionPlanBody?.plan?.title === "string" &&
+        typeof actionPlanBody?.plan?.risk_classification?.risk === "string",
+      JSON.stringify(actionPlanBody)
+    );
+
     // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
