@@ -3126,6 +3126,22 @@ class TestActionPlanDispatch(_ControllerDispatchTestCase):
             {"<opportunity summary>": "Acme renewal"},
         )
 
+    def test_onboarding_goal_matches_hr_template_and_reports_module_gap(self):
+        # hr.employee is confirmed uninstalled in this dev database (same
+        # anchor AH-0130/AH-0131/AH-0134/AH-0164 rely on for mrp.production/
+        # purchase.order), so this both proves the new `onboard_employee`
+        # template's keyword match and gives module_gap_check a third live
+        # HTTP-covered model.
+        self._authed_request(body={"goal": "onboard a new employee as sales rep"})
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        plan = body["plan"]
+        self.assertEqual(plan["intent"], "onboard_employee")
+        self.assertEqual(plan["status"], "blocked")
+        self.assertIn("hr.employee", plan["unavailable_models"])
+        self.assertIsNotNone(plan["module_gap_check"])
+
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestSaasOnboardingDispatch(_ControllerDispatchTestCase):

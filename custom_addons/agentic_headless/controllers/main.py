@@ -798,6 +798,45 @@ ACTION_PLAN_TEMPLATES = [
         "risk": "medium",
         "approval_required": True,
     },
+    {
+        "intent": "onboard_employee",
+        "title": "Onboard a new employee",
+        "keywords": ["hire", "onboard", "onboarding", "new employee", "new hire", "recruit", "staff member"],
+        "required_models": ["hr.employee"],
+        "required_inputs": ["employee name", "job position"],
+        "optional_inputs": ["department", "manager", "work email", "start date"],
+        "operations": [
+            {
+                "operation": "search_read",
+                "endpoint": "/agentic/v1/search_read",
+                "model": "hr.department",
+                "purpose": "Resolve the target department before creating the employee record.",
+                "payload_template": {
+                    "model": "hr.department",
+                    "domain": [["name", "ilike", "<department name>"]],
+                    "fields": ["name", "manager_id"],
+                    "limit": 5,
+                },
+            },
+            {
+                "operation": "create",
+                "endpoint": "/agentic/v1/create",
+                "model": "hr.employee",
+                "purpose": "Create a draft employee record after name, position, and department are confirmed.",
+                "payload_template": {
+                    "model": "hr.employee",
+                    "values": {
+                        "name": "<employee name>",
+                        "job_title": "<job position>",
+                        "department_id": "<hr.department id, optional>",
+                        "work_email": "<work email, optional>",
+                    },
+                },
+            },
+        ],
+        "risk": "medium",
+        "approval_required": True,
+    },
 ]
 
 
