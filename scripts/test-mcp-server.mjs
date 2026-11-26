@@ -660,6 +660,39 @@ async function main() {
       JSON.stringify(actionPlanBody)
     );
 
+    // 16f. AH-0224 closes odoo_okf_bundle, the next-safest of the 2
+    // remaining zero-MCP-coverage tools AH-0222 named (odoo_execute_plan,
+    // odoo_okf_bundle). odoo_okf_bundle is argument-free (inputSchema has
+    // no properties) and read-only — it never creates/writes/calls
+    // anything, only reads the current ERP state and renders it as OKF
+    // markdown files — same shape as odoo_multi_company_readiness /
+    // odoo_permission_profiles above. Assert on real bundle fields
+    // (okf_version, a positive file_count, a files array whose entries
+    // look like real OKF documents) to prove the dispatch reached
+    // build_okf_bundle() rather than returning an empty envelope.
+    const okfBundle = await client.request("tools/call", {
+      name: "odoo_okf_bundle",
+      arguments: {},
+    });
+    const okfBundleBody = parseToolCallText(okfBundle);
+    ok(
+      "odoo_okf_bundle round-trips to a real ok:true response with files",
+      okfBundleBody?.ok === true &&
+        okfBundleBody?.okf_version === "0.1" &&
+        typeof okfBundleBody?.file_count === "number" &&
+        okfBundleBody?.file_count > 0 &&
+        Array.isArray(okfBundleBody?.files) &&
+        okfBundleBody?.files.length === okfBundleBody?.file_count &&
+        typeof okfBundleBody?.files[0]?.path === "string" &&
+        typeof okfBundleBody?.files[0]?.content === "string",
+      JSON.stringify({
+        ok: okfBundleBody?.ok,
+        okf_version: okfBundleBody?.okf_version,
+        file_count: okfBundleBody?.file_count,
+        first_file_path: okfBundleBody?.files?.[0]?.path,
+      })
+    );
+
     // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
