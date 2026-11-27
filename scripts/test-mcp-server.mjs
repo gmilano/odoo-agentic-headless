@@ -693,6 +693,30 @@ async function main() {
       })
     );
 
+    // 16g. AH-0225 closes odoo_execute_plan, the last zero-MCP-coverage tool
+    // named by the AH-0219/AH-0221/AH-0222/AH-0224 sweep. Unlike the other
+    // closures above, odoo_execute_plan can perform real writes when called
+    // with an already-approved AHR reference, so this test deliberately
+    // exercises only the safe rejection path — approved omitted (required by
+    // the tool's own inputSchema, so the dispatch never reaches Odoo with a
+    // truthy approved) — and asserts on the controller's actual
+    // "approval_required" error shape (ok:false, error.code/error.message),
+    // never a live execution.
+    const executePlanRejected = await client.request("tools/call", {
+      name: "odoo_execute_plan",
+      arguments: {
+        plan: { operations: [{ operation: "search_read", model: "res.partner", domain: [] }] },
+        approved: false,
+      },
+    });
+    const executePlanRejectedBody = parseToolCallText(executePlanRejected);
+    ok(
+      "odoo_execute_plan without approved=true is rejected, not executed",
+      executePlanRejectedBody?.ok === false &&
+        executePlanRejectedBody?.error?.code === "approval_required",
+      JSON.stringify(executePlanRejectedBody)
+    );
+
     // 17. malformed JSON-RPC line -> JSON-RPC parse error (-32700), id null
     const rawLines = await client.sendRawAndWait("{not json");
     const parseErr = rawLines.map((l) => {
