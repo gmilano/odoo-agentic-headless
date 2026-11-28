@@ -77,6 +77,64 @@ class AgenticApprovalRequest(models.Model):
         string="Rollback Checklist",
         sanitize=False,
     )
+    company_id = fields.Many2one(
+        "res.company",
+        readonly=True,
+        copy=False,
+        help="Best-effort company scope resolved at creation time from this request's "
+             "normalized_operations_json ('write' operations targeting a company_id-carrying "
+             "model, when every matching record resolves to the same single company). Left "
+             "empty (shared/unresolved) when no write operation is checkable or when matching "
+             "records span more than one company — callers must then fall back to the slower "
+             "per-record inference the controller's company-scope filter already does. This is "
+             "a stored fast path for that inference, not a replacement for create/search_read-only "
+             "plans, which never carry an identifiable target company.",
+    )
+
+    @api.model
+    def _infer_company_id_from_operations(self, normalized_operations_json):
+        """Resolve a single company_id from this request's write operations, if unambiguous.
+
+        Mirrors the controller's `_approval_request_in_company_scope` inference (only
+        `write` operations touch an existing record id), but collects every company_id
+        the referenced ids actually resolve to instead of just checking membership in one
+        scope. Returns None when there is no checkable write operation, or when the
+        referenced records resolve to more than one distinct company — both cases where a
+        single stored company_id would be wrong rather than merely absent.
+        """
+        try:
+            operations = json.loads(normalized_operations_json or "[]")
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(operations, list):
+            return None
+
+        found_company_ids = set()
+        for operation in operations:
+            if not isinstance(operation, dict) or operation.get("operation") != "write":
+                continue
+            model_name = operation.get("model")
+            payload = operation.get("payload")
+            if not model_name or not isinstance(payload, dict):
+                continue
+            ids = payload.get("ids")
+            if not isinstance(ids, list):
+                continue
+            ids = [item for item in ids if isinstance(item, int) and not isinstance(item, bool)]
+            if not ids or model_name not in self.env:
+                continue
+            try:
+                target_model = self.env[model_name].sudo()
+                if "company_id" not in target_model.fields_get(attributes=["type"]):
+                    continue
+                records = target_model.browse(ids).exists()
+                found_company_ids.update(records.mapped("company_id").ids)
+            except Exception:
+                return None
+
+        if len(found_company_ids) == 1:
+            return next(iter(found_company_ids))
+        return None
 
     @api.depends("execution_result_json")
     def _compute_rollback_checklist(self):
@@ -99,6 +157,12 @@ class AgenticApprovalRequest(models.Model):
         for record in records:
             if not record.approval_reference:
                 record.approval_reference = f"AHR-{record.id:06d}"
+            if not record.company_id and record.normalized_operations_json:
+                inferred_company_id = self._infer_company_id_from_operations(
+                    record.normalized_operations_json
+                )
+                if inferred_company_id:
+                    record.company_id = inferred_company_id
         return records
 
     def action_approve(self):

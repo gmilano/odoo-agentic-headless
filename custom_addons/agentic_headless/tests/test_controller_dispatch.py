@@ -2403,6 +2403,66 @@ class TestApprovalRequestsDispatch(_ControllerDispatchTestCase):
         self.assertIn(approval_reference, refs)
         self.assertFalse(body["company_scoped"])
 
+    def test_create_stores_resolved_company_id_from_write_operation(self):
+        # Companion to AH-0195's inference-based scope filter: `company_id` is now
+        # resolved and stored on the record at creation time (fast path), instead of
+        # only ever being inferred on each `list` call. A write op touching a single
+        # foreign company's record should populate it immediately.
+        other_company = self.env["res.company"].create({"name": "AH-0226 Company Field Co"})
+        partner = self.env["res.partner"].create({
+            "name": "AH-0226 Company Field Customer",
+            "company_id": other_company.id,
+        })
+
+        self._authed_request(body={
+            "action": "create",
+            "goal": "AH-0226 stored company_id plan",
+            "operations": [{
+                "operation": "write",
+                "payload": {"model": "res.partner", "ids": [partner.id], "values": {"ref": "AH-0226"}},
+            }],
+        })
+        create_body = self._body(self.controller.approval_requests())
+        self.assertEqual(create_body["approval_request"]["company_id"], other_company.id)
+
+        approval = self.env["agentic.approval.request"].search(
+            [("approval_reference", "=", create_body["approval_request"]["approval_reference"])]
+        )
+        self.assertEqual(approval.company_id.id, other_company.id)
+
+    def test_create_leaves_company_id_empty_for_search_read_only_plan(self):
+        # A read-only plan (no write operation) has no identifiable target record, so
+        # inference must not invent a company_id -- mirrors `checkable = False` passing
+        # through unscoped in `_approval_request_in_company_scope`.
+        reference = self._create_approval()
+        approval = self.env["agentic.approval.request"].search(
+            [("approval_reference", "=", reference)]
+        )
+        self.assertFalse(approval.company_id)
+
+    def test_create_leaves_company_id_empty_when_write_targets_span_two_companies(self):
+        # Ambiguous input (ids resolving to more than one distinct company) must not
+        # collapse to an arbitrary single company_id.
+        company_a = self.env["res.company"].create({"name": "AH-0226 Ambiguous Co A"})
+        company_b = self.env["res.company"].create({"name": "AH-0226 Ambiguous Co B"})
+        partner_a = self.env["res.partner"].create({"name": "AH-0226 Ambiguous Partner A", "company_id": company_a.id})
+        partner_b = self.env["res.partner"].create({"name": "AH-0226 Ambiguous Partner B", "company_id": company_b.id})
+
+        self._authed_request(body={
+            "action": "create",
+            "goal": "AH-0226 ambiguous company plan",
+            "operations": [{
+                "operation": "write",
+                "payload": {
+                    "model": "res.partner",
+                    "ids": [partner_a.id, partner_b.id],
+                    "values": {"ref": "AH-0226"},
+                },
+            }],
+        })
+        create_body = self._body(self.controller.approval_requests())
+        self.assertIsNone(create_body["approval_request"]["company_id"])
+
 
 class TestWatchlistDispatch(_ControllerDispatchTestCase):
     """`/agentic/v1/watchlist` (AH-0126) had zero dispatch-level coverage —

@@ -6378,8 +6378,14 @@ def _audit_query_log_in_company_scope(log, company_domain_clause, company_field_
 def _approval_request_in_company_scope(record, company_domain_clause, company_field_cache):
     """True if this approval request should be visible under company_domain_clause.
 
-    Fail-open, mirroring `_audit_query_log_in_company_scope`: `agentic.approval.request`
-    carries no company_id of its own, so scoping is inferred from the record ids its
+    Fast path (added alongside the stored `company_id` field): when the record's own
+    `company_id` was successfully resolved at creation time, just check it against
+    `company_domain_clause` directly, same as any other company-scoped model -- no JSON
+    parsing or extra queries needed.
+
+    Fail-open fallback, mirroring `_audit_query_log_in_company_scope`: older records (or
+    ones where creation-time inference was ambiguous/unresolvable) carry no `company_id`
+    of their own, so scoping is inferred from the record ids their
     `normalized_operations_json` actually references. Only `write` operations touch an
     existing record (`create` makes a new one; `search_read` carries a domain, not a
     specific id) so those are the only operations checked. A request is excluded only
@@ -6387,6 +6393,13 @@ def _approval_request_in_company_scope(record, company_domain_clause, company_fi
     its ids resolve inside the scoped company; a plan with no checkable write operation
     always passes through.
     """
+    if record.company_id:
+        return bool(
+            request.env["agentic.approval.request"].sudo().search_count(
+                [("id", "=", record.id)] + list(company_domain_clause)
+            )
+        )
+
     try:
         operations = json.loads(record.normalized_operations_json or "[]")
     except (ValueError, TypeError):
@@ -7484,6 +7497,7 @@ def serialize_approval_request(record, include_plan=False, include_execution_res
         "goal": record.goal,
         "requested_by": record.requested_by,
         "created_at": record.create_date,
+        "company_id": record.company_id.id or None,
         "approved_by": record.approved_by_id.display_name if record.approved_by_id else None,
         "approved_at": record.approved_at,
         "consumed_at": record.consumed_at,
