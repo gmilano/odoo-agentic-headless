@@ -2554,9 +2554,29 @@ class AgenticHeadlessController(http.Controller):
                 candidates = approval_model.search(
                     domain, order=APPROVAL_REQUEST_SORT_ORDERS[sort], limit=internal_limit
                 )
+            # AH-0227: candidates whose own `company_id` is already set (the stored
+            # field added in AH-0226) need no per-record inference at all -- a single
+            # batched search against `company_domain_clause` tells us exactly which of
+            # those ids are in scope, replacing what would otherwise be one
+            # `_approval_request_in_company_scope` call (and, pre-AH-0226, a whole
+            # operations-walk) per record. Only candidates with no `company_id` set
+            # (older rows, or ones where creation-time inference was ambiguous) still
+            # go through the per-record inference fallback.
+            with_company_ids = [rec.id for rec in candidates if rec.company_id]
+            in_scope_with_company_ids = set()
+            if with_company_ids:
+                in_scope_with_company_ids = set(
+                    approval_model.search(
+                        [("id", "in", with_company_ids)] + list(company_domain_clause)
+                    ).ids
+                )
             filtered = [
                 rec for rec in candidates
-                if _approval_request_in_company_scope(rec, company_domain_clause, company_field_cache)
+                if (
+                    rec.id in in_scope_with_company_ids
+                    if rec.company_id
+                    else _approval_request_in_company_scope(rec, company_domain_clause, company_field_cache)
+                )
             ]
             records = approval_model.concat(*filtered[offset:offset + limit])
         # A caller filtering down to one specific approval_reference (e.g. to inspect
