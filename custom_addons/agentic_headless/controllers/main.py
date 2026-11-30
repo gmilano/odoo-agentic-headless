@@ -799,6 +799,43 @@ ACTION_PLAN_TEMPLATES = [
         "approval_required": True,
     },
     {
+        "intent": "create_project_task",
+        "title": "Create a project task",
+        "keywords": ["project task", "task", "project", "milestone", "deliverable", "assign work"],
+        "required_models": ["project.task", "project.project"],
+        "required_inputs": ["task name or summary", "project"],
+        "optional_inputs": ["assignee", "deadline", "stage", "description"],
+        "operations": [
+            {
+                "operation": "search_read",
+                "endpoint": "/agentic/v1/search_read",
+                "model": "project.project",
+                "purpose": "Resolve the target project before creating the task.",
+                "payload_template": {
+                    "model": "project.project",
+                    "domain": [["name", "ilike", "<project name>"]],
+                    "fields": ["name", "user_id"],
+                    "limit": 5,
+                },
+            },
+            {
+                "operation": "create",
+                "endpoint": "/agentic/v1/create",
+                "model": "project.task",
+                "purpose": "Create a draft task after project and summary are confirmed.",
+                "payload_template": {
+                    "model": "project.task",
+                    "values": {
+                        "name": "<task name or summary>",
+                        "project_id": "<project.project id>",
+                        "user_ids": "<assignee res.users id, optional>",
+                        "date_deadline": "<deadline, optional>",
+                    },
+                },
+            },
+        ],
+    },
+    {
         "intent": "onboard_employee",
         "title": "Onboard a new employee",
         "keywords": ["hire", "onboard", "onboarding", "new employee", "new hire", "recruit", "staff member"],

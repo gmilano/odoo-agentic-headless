@@ -3202,6 +3202,21 @@ class TestActionPlanDispatch(_ControllerDispatchTestCase):
         self.assertIn("hr.employee", plan["unavailable_models"])
         self.assertIsNotNone(plan["module_gap_check"])
 
+    def test_project_task_goal_matches_template_and_reports_module_gap(self):
+        # project.task is confirmed uninstalled in this dev database (same
+        # anchor as hr.employee/mrp.production/purchase.order), so this both
+        # proves the new `create_project_task` template's keyword match and
+        # gives module_gap_check a fourth live HTTP-covered model.
+        self._authed_request(body={"goal": "create a new project task to design the milestone deliverable"})
+        response = self.controller.action_plan()
+        body = self._body(response)
+        self.assertEqual(response.status_code, 200)
+        plan = body["plan"]
+        self.assertEqual(plan["intent"], "create_project_task")
+        self.assertEqual(plan["status"], "blocked")
+        self.assertIn("project.task", plan["unavailable_models"])
+        self.assertIsNotNone(plan["module_gap_check"])
+
 
 @tagged("agentic_headless", "post_install", "-at_install")
 class TestSaasOnboardingDispatch(_ControllerDispatchTestCase):
