@@ -12,7 +12,7 @@ unsupervised.
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 [![API](https://img.shields.io/badge/API-v1-00B894)](#-agentic-api)
-[![MCP](https://img.shields.io/badge/MCP-27%20tools-6C5CE7)](#-mcp-server)
+[![MCP](https://img.shields.io/badge/MCP-29%20tools-6C5CE7)](#-mcp-server)
 [![Tests](https://img.shields.io/badge/tests-380%20passing-2ECC71)](#)
 [![License](https://img.shields.io/badge/License-LGPL--3.0-blue.svg)](LICENSE)
 
@@ -24,7 +24,7 @@ unsupervised.
 
 This workspace keeps **upstream Odoo** in `vendor/odoo` and your **custom modules**
 in `custom_addons`. The flagship module is **`agentic_headless`** — a
-guard-railed JSON API, with a 27-tool MCP server on top, that gives agents
+guard-railed JSON API, with a 29-tool MCP server on top, that gives agents
 everything they need to work with Odoo programmatically.
 
 Dozens of projects now connect an LLM to Odoo's XML-RPC/MCP layer. What's rare
@@ -156,7 +156,7 @@ is the part of this project that's hard to find elsewhere.
 
 ### 🤖 MCP server
 
-`scripts/mcp-server.js` exposes all 27 endpoints as typed MCP tools, so any
+`scripts/mcp-server.js` exposes 29 typed MCP tools covering the full API, so any
 MCP-compatible agent (Claude, GEAI, Cursor…) gets the full capability set —
 including `odoo_plan_and_submit`, which chains planning straight into the
 approval queue in one call.
